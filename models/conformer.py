@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -104,16 +106,30 @@ class FeedForward(nn.Module):
 
 
 class ConvModule(nn.Module):
-    """Conformer convolution module: LN -> PW(2D) -> GLU -> DW(k) -> BN -> SiLU -> PW(D) -> Dropout."""
+    """Conformer convolution module: LN -> PW(2D) -> GLU -> DW(k) -> Norm -> SiLU -> PW(D) -> Dropout."""
 
-    def __init__(self, d_model: int, kernel_size: int = 31, dropout: float = 0.0):
+    def __init__(
+        self,
+        d_model: int,
+        kernel_size: int = 31,
+        dropout: float = 0.0,
+        conv_norm: str = "batchnorm",
+    ):
         super().__init__()
         if kernel_size % 2 == 0:
             raise ValueError(f"kernel_size must be odd, got {kernel_size}")
         self.ln = nn.LayerNorm(d_model)
         self.pw1 = nn.Conv1d(d_model, 2 * d_model, kernel_size=1)
         self.dw = nn.Conv1d(d_model, d_model, kernel_size=kernel_size, padding=kernel_size // 2, groups=d_model)
-        self.bn = nn.BatchNorm1d(d_model)
+        self.conv_norm = conv_norm
+        if conv_norm == "batchnorm":
+            self.bn: nn.Module = nn.BatchNorm1d(d_model)
+        elif conv_norm == "layernorm":
+            self.norm: nn.Module = nn.LayerNorm(d_model)
+        elif conv_norm == "groupnorm":
+            self.norm = nn.GroupNorm(math.gcd(8, d_model), d_model)
+        else:
+            raise ValueError(f"unknown conv_norm={conv_norm!r}")
         self.pw2 = nn.Conv1d(d_model, d_model, kernel_size=1)
         self.dropout = nn.Dropout(dropout)
 
@@ -123,7 +139,12 @@ class ConvModule(nn.Module):
         y = self.pw1(y)                              # (B, 2D, T)
         y = F.glu(y, dim=1)                          # (B, D, T)
         y = self.dw(y)                               # (B, D, T)
-        y = self.bn(y)
+        if self.conv_norm == "batchnorm":
+            y = self.bn(y)
+        elif self.conv_norm == "layernorm":
+            y = self.norm(y.transpose(1, 2)).transpose(1, 2)
+        else:
+            y = self.norm(y)
         y = F.silu(y)
         y = self.pw2(y)                              # (B, D, T)
         y = self.dropout(y)
@@ -158,6 +179,7 @@ class ConformerLayer(nn.Module):
         cnn_module_kernel: int = 31,
         dropout: float = 0.0,
         use_se: bool = False,
+        conv_norm: str = "batchnorm",
     ):
         super().__init__()
         self.norm_ff1 = nn.LayerNorm(d_model)
@@ -165,7 +187,12 @@ class ConformerLayer(nn.Module):
         self.norm_attn = nn.LayerNorm(d_model)
         self.attn = MultiHeadSelfAttentionRotary(d_model, num_heads, dropout)
         self.attn_dropout = nn.Dropout(dropout)
-        self.conv = ConvModule(d_model, kernel_size=cnn_module_kernel, dropout=dropout)
+        self.conv = ConvModule(
+            d_model,
+            kernel_size=cnn_module_kernel,
+            dropout=dropout,
+            conv_norm=conv_norm,
+        )
         self.norm_ff2 = nn.LayerNorm(d_model)
         self.ff2 = FeedForward(d_model, feedforward_dim, dropout)
         self.norm_final = nn.LayerNorm(d_model)

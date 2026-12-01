@@ -18,6 +18,7 @@ def _build_encoder_layer(cfg: EncoderCfg) -> nn.Module:
         feedforward_dim=cfg.feedforward_dim,
         cnn_module_kernel=cfg.cnn_module_kernel,
         dropout=cfg.dropout,
+        conv_norm=cfg.conv_norm,
     )
     if cfg.encoder_type == "conformer":
         return ConformerLayer(**common)
@@ -32,6 +33,12 @@ class Encoder(nn.Module):
     def __init__(self, in_channels: int, cfg: EncoderCfg):
         super().__init__()
         self.in_proj = nn.Conv1d(in_channels, cfg.d_model, kernel_size=1)
+        if cfg.use_mask_token:
+            self.mask_token: nn.Parameter | None = nn.Parameter(
+                torch.randn(1, 1, cfg.d_model) * 0.02
+            )
+        else:
+            self.mask_token = None
 
         self.xscaling = cfg.xscaling
         if cfg.xscaling:
@@ -65,12 +72,27 @@ class Encoder(nn.Module):
             else:
                 self.mhc_wrappers.append(nn.Identity())
 
-    def forward(self, h0: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        h0: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+        return_all_layers: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         x = self.in_proj(h0).transpose(1, 2)                 # (B, T', D)
+        if frame_mask is not None:
+            mask = frame_mask.to(device=x.device, dtype=x.dtype).unsqueeze(-1)
+            if self.mask_token is not None:
+                x = x * (1.0 - mask) + self.mask_token.to(dtype=x.dtype) * mask
+            else:
+                x = x * (1.0 - mask)
+        elif self.mask_token is not None:
+            # Keep mask_token in the autograd graph so DDP never errors on unused params.
+            x = x + 0.0 * self.mask_token.to(dtype=x.dtype).sum()
         if self.xscaling:
             x = x * self.xscale
 
         residuals: torch.Tensor = x
+        layer_outputs: list[torch.Tensor] | None = [] if return_all_layers else None
 
         for i, layer in enumerate(self.layers):
             use_mhc = self._mhc_layers[i]
@@ -83,11 +105,16 @@ class Encoder(nn.Module):
                     residuals = self._apply_per_stream(residuals, layer)
                 else:
                     residuals = layer(residuals)
+            if layer_outputs is not None:
+                layer_h = residuals.mean(dim=0) if residuals.dim() == 4 else residuals
+                layer_outputs.append(layer_h.transpose(1, 2))
 
         if residuals.dim() == 4:
             residuals = residuals.mean(dim=0)
 
         x = residuals.transpose(1, 2)                         # (B, D, T')
+        if layer_outputs is not None:
+            return x, layer_outputs
         return x
 
     def _apply_per_stream(self, residuals: torch.Tensor, layer: nn.Module) -> torch.Tensor:

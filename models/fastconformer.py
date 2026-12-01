@@ -15,6 +15,7 @@ class FastConformerLayer(ConformerLayer):
         cnn_module_kernel: int = 9,
         dropout: float = 0.0,
         use_se: bool = True,
+        conv_norm: str = "batchnorm",
     ):
         super().__init__(
             d_model=d_model,
@@ -23,4 +24,5 @@ class FastConformerLayer(ConformerLayer):
             cnn_module_kernel=cnn_module_kernel,
             dropout=dropout,
             use_se=use_se,
+            conv_norm=conv_norm,
         )

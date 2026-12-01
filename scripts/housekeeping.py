@@ -597,9 +597,20 @@ class CommonVoiceBnAdapter(DatasetAdapter):
 def _authenticate_kaggle() -> "object":
     from kaggle.api.kaggle_api_extended import KaggleApi
 
-    # KaggleApi reads KAGGLE_USERNAME / KAGGLE_KEY from the env. Touch them so
-    # a missing key fails fast here rather than inside the SDK.
-    _require_env("KAGGLE_USERNAME", "KAGGLE_KEY")
+    # KaggleApi supports KAGGLE_API_TOKEN (KGAT_...), KAGGLE_USERNAME/KAGGLE_KEY,
+    # and ~/.kaggle/{kaggle.json,access_token}. Only require the legacy env pair
+    # when neither KAGGLE_API_TOKEN nor credential files are present.
+    kaggle_dir = Path(
+        os.environ.get("KAGGLE_CONFIG_DIR") or (Path.home() / ".kaggle")
+    ).expanduser()
+    has_cred_file = (
+        (kaggle_dir / "kaggle.json").is_file()
+        or (kaggle_dir / "access_token").is_file()
+        or (Path.home() / ".kaggle" / "kaggle.json").is_file()
+        or (Path.home() / ".kaggle" / "access_token").is_file()
+    )
+    if not os.environ.get("KAGGLE_API_TOKEN") and not has_cred_file:
+        _require_env("KAGGLE_USERNAME", "KAGGLE_KEY")
     api = KaggleApi()
     api.authenticate()
     return api
@@ -727,33 +738,46 @@ class BengaliAISpeechAdapter(DatasetAdapter):
         out_dir = dest_root / self._COMPETITION
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        if (out_dir / "train.csv").exists() and (out_dir / "train_mp3s").is_dir():
+        marker = out_dir / ".extract.done"
+        if marker.exists() and (out_dir / "train.csv").exists() and (out_dir / "train_mp3s").is_dir():
             for archive in out_dir.glob("*.zip"):
                 archive.unlink(missing_ok=True)
             print(f"[bengaliai_speech] already extracted under {out_dir!s}")
             return out_dir
 
-        api = _authenticate_kaggle()
-        print(f"[bengaliai_speech] downloading kaggle competition {self._COMPETITION}")
-        api.competition_download_files(self._COMPETITION, path=str(out_dir), quiet=False)
-
         zip_path = out_dir / f"{self._COMPETITION}.zip"
         if not zip_path.exists():
             zips = sorted(out_dir.glob("*.zip"))
-            if not zips:
-                raise FileNotFoundError(
-                    f"[bengaliai_speech] no zip found in {out_dir!s} after download "
-                    f"(did you accept the competition rules at "
-                    f"kaggle.com/competitions/{self._COMPETITION}?)"
-                )
-            zip_path = zips[0]
+            if zips:
+                zip_path = zips[0]
+            else:
+                api = _authenticate_kaggle()
+                print(f"[bengaliai_speech] downloading kaggle competition {self._COMPETITION}")
+                api.competition_download_files(self._COMPETITION, path=str(out_dir), quiet=False)
+                if not zip_path.exists():
+                    zips = sorted(out_dir.glob("*.zip"))
+                    if not zips:
+                        raise FileNotFoundError(
+                            f"[bengaliai_speech] no zip found in {out_dir!s} after download "
+                            f"(did you accept the competition rules at "
+                            f"kaggle.com/competitions/{self._COMPETITION}?)"
+                        )
+                    zip_path = zips[0]
 
         print(
-            f"[bengaliai_speech] extracting {zip_path.name} "
+            f"[bengaliai_speech] extracting train.csv + train_mp3s from {zip_path.name} "
             f"({zip_path.stat().st_size >> 30} GB)"
         )
         with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(out_dir)
+            members = [
+                m for m in zf.namelist()
+                if m == "train.csv" or m.startswith("train_mp3s/")
+            ]
+            if not members:
+                zf.extractall(out_dir)
+            else:
+                zf.extractall(out_dir, members=members)
+        marker.write_text("ok\n", encoding="utf-8")
         zip_path.unlink(missing_ok=True)
         return out_dir
 
@@ -765,30 +789,61 @@ class BengaliAISpeechAdapter(DatasetAdapter):
         if not csv.exists():
             print(f"[bengaliai_speech] missing {csv!s}")
             return
+        if not clips_dir.is_dir():
+            print(f"[bengaliai_speech] missing {clips_dir!s}")
+            return
 
         df = pd.read_csv(csv)
         if "id" not in df.columns or "sentence" not in df.columns:
             print(f"[bengaliai_speech] unexpected csv columns: {list(df.columns)}")
             return
 
-        for _, row in df.iterrows():
-            file_id = str(row["id"])
-            audio_path = clips_dir / f"{file_id}.mp3"
-            if not audio_path.exists():
+        meta_by_id: dict[str, Optional[str]] = {}
+        for raw_id, sentence in zip(df["id"].tolist(), df["sentence"].tolist()):
+            if isinstance(raw_id, str):
+                file_id = raw_id
+            elif raw_id is None or pd.isna(raw_id):
                 continue
-            sentence = row["sentence"]
-            text = None if sentence is None or pd.isna(sentence) else str(sentence)
-            rec: Record = {
-                "audio_filepath": str(audio_path),
-                "text": text,
-                "duration": None,
-                "sample_rate": None,
-                "dataset": self.name,
-                "id": file_id,
-                "speaker_id": None,
-                "language": self.language,
-            }
-            yield rec
+            else:
+                file_id = str(raw_id)
+
+            if isinstance(sentence, str):
+                text: Optional[str] = sentence
+            elif sentence is None or pd.isna(sentence):
+                text = None
+            else:
+                text = str(sentence)
+            meta_by_id[file_id] = text
+
+        emitted = 0
+        with os.scandir(clips_dir) as it:
+            for entry in it:
+                if not entry.is_file():
+                    continue
+                fname = entry.name
+                if not fname.lower().endswith(".mp3"):
+                    continue
+                file_id = fname[:-4]
+                if file_id not in meta_by_id:
+                    continue
+                try:
+                    if entry.stat().st_size < 1024:
+                        continue
+                except OSError:
+                    continue
+                emitted += 1
+                yield {
+                    "audio_filepath": entry.path,
+                    "text": meta_by_id[file_id],
+                    "duration": None,
+                    "sample_rate": None,
+                    "dataset": self.name,
+                    "id": file_id,
+                    "speaker_id": None,
+                    "language": self.language,
+                }
+        if emitted == 0:
+            print(f"[bengaliai_speech] no valid labeled mp3 clips under {clips_dir!s}")
 
 
 class IndicVoicesAdapter(DatasetAdapter):
@@ -1354,9 +1409,11 @@ def publish_checkpoint(
     repo_id: str,
     commit_message: str | None = None,
     private: bool = True,
+    *,
+    step: object | None = None,
+    cfg_dict: dict[str, Any] | None = None,
 ) -> str:
     """Push ``last.pt`` + a generated model card + ``config.yaml`` to a HF model repo."""
-    import torch
     import yaml
     from huggingface_hub import HfApi
 
@@ -1369,59 +1426,56 @@ def publish_checkpoint(
         repo_id=repo_id, repo_type="model", exist_ok=True, private=private
     )
 
-    print(f"[publish] reading checkpoint: {ckpt_path}", flush=True)
-    ckpt = torch.load(str(ckpt_path), map_location="cpu")
-    step = ckpt.get("step", "?")
-    cfg = ckpt.get("cfg", {})
-    cfg_yaml = yaml.safe_dump(cfg, sort_keys=False)
+    if step is not None and cfg_dict is not None:
+        resolved_step: object = step
+        cfg_yaml = yaml.safe_dump(cfg_dict, sort_keys=False)
+    else:
+        import torch
 
-    git_hash = (
-        subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
-    )
-    msg = commit_message or f"publish step={step} git={git_hash}"
+        print(f"[publish] reading checkpoint: {ckpt_path}", flush=True)
+        ckpt = torch.load(str(ckpt_path), map_location="cpu")
+        resolved_step = step if step is not None else ckpt.get("step", "?")
+        cfg = cfg_dict if cfg_dict is not None else ckpt.get("cfg", {})
+        cfg_yaml = yaml.safe_dump(cfg, sort_keys=False)
+
+    try:
+        git_hash = (
+            subprocess.check_output(["git", "rev-parse", "HEAD"]).decode().strip()
+        )
+    except Exception:
+        git_hash = "unknown"
+    msg = commit_message or f"publish step={resolved_step} git={git_hash}"
     print(f"[publish] uploading {ckpt_path} -> {repo_id} ({msg})")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         readme_path = tmp_dir / "README.md"
         readme_path.write_text(
-            _render_model_card(repo_id, step, cfg_yaml), encoding="utf-8"
+            _render_model_card(repo_id, resolved_step, cfg_yaml), encoding="utf-8"
         )
         config_path = tmp_dir / "config.yaml"
         config_path.write_text(cfg_yaml, encoding="utf-8")
+        # Symlink (or copy fallback) checkpoint into temp upload folder so all 3
+        # files land in a single atomic HF commit.
+        staged_ckpt = tmp_dir / "last.pt"
+        try:
+            staged_ckpt.symlink_to(ckpt_path.resolve())
+        except OSError:
+            import shutil
+
+            shutil.copyfile(ckpt_path, staged_ckpt)
 
         print(
-            f"[publish] uploading last.pt ({ckpt_path.stat().st_size / (1024**3):.2f} GiB)",
+            f"[publish] uploading last.pt ({ckpt_path.stat().st_size / (1024**3):.2f} GiB) + README.md + config.yaml",
             flush=True,
         )
-        api.upload_file(
-            path_or_fileobj=str(ckpt_path),
-            path_in_repo="last.pt",
+        api.upload_folder(
+            folder_path=str(tmp_dir),
             repo_id=repo_id,
             repo_type="model",
             commit_message=msg,
         )
-        print("[publish] last.pt uploaded", flush=True)
-
-        print("[publish] uploading README.md", flush=True)
-        api.upload_file(
-            path_or_fileobj=str(readme_path),
-            path_in_repo="README.md",
-            repo_id=repo_id,
-            repo_type="model",
-            commit_message=msg,
-        )
-        print("[publish] README.md uploaded", flush=True)
-
-        print("[publish] uploading config.yaml", flush=True)
-        api.upload_file(
-            path_or_fileobj=str(config_path),
-            path_in_repo="config.yaml",
-            repo_id=repo_id,
-            repo_type="model",
-            commit_message=msg,
-        )
-        print("[publish] config.yaml uploaded", flush=True)
+        print("[publish] upload complete", flush=True)
 
     url = f"https://huggingface.co/{repo_id}"
     print(f"[publish] done: {url}")

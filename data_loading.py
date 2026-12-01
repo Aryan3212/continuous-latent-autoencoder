@@ -27,6 +27,7 @@ class DatasetConfig:
     sample_rate: int = 16000
     segment_seconds: float = 2.0
     random_crop: bool = True
+    repeat_short_clips: bool = False
 
 
 class PackedShardError(RuntimeError):
@@ -428,6 +429,7 @@ class PackedTarDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
         # crop/pad path. It is deliberately not a clamp or normalization.
         wav = wav * restore_gain
         tensor = torch.from_numpy(wav[:, 0].copy())
+        orig_samples = int(tensor.numel())
         if self.random_crop:
             if tensor.numel() < self.num_samples:
                 tensor = F.pad(tensor, (0, self.num_samples - tensor.numel()))
@@ -436,7 +438,12 @@ class PackedTarDataset(torch.utils.data.IterableDataset[dict[str, Any]]):
                 tensor = tensor[start : start + self.num_samples]
         else:
             tensor = _start_crop(tensor, self.num_samples)
-        return {"wav": tensor, "meta": wrapper["original"]}
+        return {
+            "wav": tensor,
+            "meta": wrapper["original"],
+            "valid_samples": min(orig_samples, self.num_samples),
+            "orig_samples": orig_samples,
+        }
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         worker = torch.utils.data.get_worker_info()
@@ -539,6 +546,14 @@ def _random_crop(wav: torch.Tensor, num_samples: int) -> torch.Tensor:
     return wav[start : start + num_samples]
 
 
+def _repeat_crop(wav: torch.Tensor, num_samples: int) -> torch.Tensor:
+    if wav.numel() < num_samples:
+        repeats = math.ceil(num_samples / max(1, wav.numel()))
+        return wav.repeat(repeats)[:num_samples]
+    start = random.randint(0, wav.numel() - num_samples)
+    return wav[start : start + num_samples]
+
+
 def _start_crop(wav: torch.Tensor, num_samples: int) -> torch.Tensor:
     if wav.numel() < num_samples:
         return F.pad(wav, (0, num_samples - wav.numel()))
@@ -579,12 +594,36 @@ class AudioDataset(torch.utils.data.Dataset):
         self.cfg = cfg
         records = _read_manifest(cfg.manifest)
         self.items = [item for item, _ in records]
-        self._manifest_roots = [root for _, root in records]
+        # Deduplicate manifest root strings so spawn workers don't duplicate
+        # ~1M pathlib.Path objects in CPU RAM on Colab.
+        unique_roots: list[str] = []
+        root_to_idx: dict[str, int] = {}
+        root_indices: list[int] = []
+        for _, root in records:
+            root_str = str(root)
+            ridx = root_to_idx.get(root_str)
+            if ridx is None:
+                ridx = len(unique_roots)
+                root_to_idx[root_str] = ridx
+                unique_roots.append(root_str)
+            root_indices.append(ridx)
+        self._unique_roots = unique_roots
+        self._root_indices = None if len(unique_roots) <= 1 else root_indices
         self.num_samples = int(math.ceil(cfg.segment_seconds * cfg.sample_rate))
         self._resamplers: dict[int, Any] = {}
 
     def __len__(self) -> int:
         return len(self.items)
+
+    def _resolve_path(self, idx: int, path: str) -> str:
+        if os.path.isabs(path) or not self._unique_roots:
+            return path
+        root_str = (
+            self._unique_roots[0]
+            if self._root_indices is None
+            else self._unique_roots[self._root_indices[idx]]
+        )
+        return os.path.join(root_str, path)
 
     def _resample(self, wav: torch.Tensor, src_sr: int) -> torch.Tensor:
         if src_sr == self.cfg.sample_rate:
@@ -595,28 +634,60 @@ class AudioDataset(torch.utils.data.Dataset):
             )
         return self._resamplers[src_sr](wav)
 
-    def __getitem__(self, idx: int) -> dict[str, Any]:
+    def _load_one(self, idx: int) -> tuple[torch.Tensor, dict[str, Any], int, int]:
         item = self.items[idx]
-        path = item["audio_filepath"]
-        if not os.path.isabs(path):
-            path = str(self._manifest_roots[idx] / path)
-        wav, sr = torchaudio.load(path)
-        if wav.ndim > 1:
-            wav = wav.mean(dim=0)
-        else:
-            wav = wav.flatten()
+        path = self._resolve_path(idx, item["audio_filepath"])
+        try:
+            data, sr = sf.read(path, dtype="float32", always_2d=True)
+            wav = torch.from_numpy(data).mean(dim=1)
+        except Exception:
+            wav, sr = torchaudio.load(path)
+            if wav.ndim > 1:
+                wav = wav.mean(dim=0)
+            else:
+                wav = wav.flatten()
+        if wav.numel() == 0:
+            raise RuntimeError(f"empty audio file: {path}")
         wav = self._resample(wav, int(sr))
+        orig_samples = int(wav.numel())
+        valid_samples = min(orig_samples, self.num_samples)
         if self.cfg.random_crop:
-            wav = _random_crop(wav, self.num_samples)
+            if self.cfg.repeat_short_clips:
+                wav = _repeat_crop(wav, self.num_samples)
+            else:
+                wav = _random_crop(wav, self.num_samples)
         else:
             wav = _start_crop(wav, self.num_samples)
-        return {"wav": wav, "meta": item}
+        return wav, item, valid_samples, orig_samples
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        n = len(self.items)
+        last_exc: Exception | None = None
+        max_tries = 8 if self.cfg.random_crop else 1
+        for attempt in range(max_tries):
+            cur = (idx + attempt) % n
+            try:
+                wav, item, valid_samples, orig_samples = self._load_one(cur)
+                return {
+                    "wav": wav,
+                    "meta": item,
+                    "valid_samples": valid_samples,
+                    "orig_samples": orig_samples,
+                }
+            except Exception as exc:
+                last_exc = exc
+        raise RuntimeError(f"AudioDataset failed to decode sample idx={idx}: {last_exc}") from last_exc
 
 
 def collate_fixed(batch: list[dict[str, Any]]) -> dict[str, Any]:
     wav = torch.stack([item["wav"] for item in batch], dim=0).unsqueeze(1)
     meta = [item["meta"] for item in batch]
-    return {"wav": wav, "meta": meta}
+    out: dict[str, Any] = {"wav": wav, "meta": meta}
+    if "valid_samples" in batch[0]:
+        out["valid_samples"] = [int(item["valid_samples"]) for item in batch]
+    if "orig_samples" in batch[0]:
+        out["orig_samples"] = [int(item["orig_samples"]) for item in batch]
+    return out
 
 
 def make_span_masks(

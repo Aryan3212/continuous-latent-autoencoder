@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+import torch
+
+from config import load_config
+from data_loading import _repeat_crop
+from losses import MultiResSTFTLoss
+from models.autoencoder import Autoencoder
+from models.visreg import VISReg
+from schema import VISRegCfg
+from train import _OnlineCTCProbe, _char_edit_distance, _ctc_greedy_decode
+
+
+def test_colab_10k_v2_config_builds_and_runs_exact_50hz_forward_backward() -> None:
+    cfg = load_config("configs/colab_10k_v2.yaml")
+    assert cfg.model.projector.output_dim == 64
+    assert cfg.model.decoder.istft_head == "complex"
+    assert cfg.data.repeat_short_clips is True
+    assert cfg.loss.visreg.global_views_only is True
+    assert cfg.train.online_probe.enabled is True
+
+    model = Autoencoder(cfg.model)
+    stft_loss = MultiResSTFTLoss(cfg.loss.stft)
+    visreg = VISReg(cfg.loss.visreg)
+
+    wav = torch.randn(2, 1, 48000)
+    h0 = model.frontend(wav)
+    # 50 Hz exact padding: 48,000 / 320 = 150 exact frames.
+    assert h0.shape == (2, 512, 150)
+
+    mask = torch.zeros(2, 150)
+    mask[:, 10:14] = 1.0
+    z = model.encoder(h0, frame_mask=mask)
+    assert z.shape == (2, 384, 150)
+
+    p = model.projector(z)
+    assert p.shape == (2, 64, 150)
+
+    # Per-timestep VISReg across independent utterances (N=T', B=2, D=64)
+    p_per_t = p.permute(2, 0, 1).contiguous()
+    l_vis, terms = visreg.forward_with_terms(p_per_t)
+    assert torch.isfinite(l_vis)
+    assert set(terms.keys()) == {
+        "visreg/center_loss",
+        "visreg/scale_loss",
+        "visreg/shape_loss",
+    }
+
+    wav_hat = model.decoder(z, target_len=wav.size(-1))
+    assert wav_hat.shape == wav.shape
+    assert torch.isfinite(wav_hat).all()
+
+    # Dynamic length inference when target_len is omitted uses samples_per_frame=320.
+    wav_hat_auto = model.decoder(z, target_len=None)
+    assert wav_hat_auto.shape == wav.shape
+
+    l_recon, stats = stft_loss(wav_hat, wav)
+    assert "stft_complex" in stats
+    assert torch.isfinite(l_recon)
+
+    total = l_recon + l_vis
+    total.backward()
+    assert model.encoder.mask_token is not None
+    assert model.encoder.mask_token.grad is not None
+    assert torch.isfinite(model.encoder.mask_token.grad).all()
+
+
+def test_polar_istft_head_remains_supported_and_finite() -> None:
+    cfg = load_config("configs/colab_10k_v2.yaml")
+    cfg.model.decoder.istft_head = "polar"
+    model = Autoencoder(cfg.model)
+    z = torch.randn(2, 384, 50, requires_grad=True)
+    wav_hat = model.decoder(z, target_len=16000)
+    assert wav_hat.shape == (2, 1, 16000)
+    wav_hat.abs().mean().backward()
+    assert z.grad is not None
+    assert torch.isfinite(z.grad).all()
+
+
+def test_mask_token_receives_zero_grad_when_unmasked_for_ddp_safety() -> None:
+    cfg = load_config("configs/colab_10k_v2.yaml")
+    model = Autoencoder(cfg.model)
+    h0 = torch.randn(2, 512, 50)
+    z = model.encoder(h0, frame_mask=None)
+    z.square().mean().backward()
+    assert model.encoder.mask_token is not None
+    assert model.encoder.mask_token.grad is not None
+    assert torch.allclose(
+        model.encoder.mask_token.grad,
+        torch.zeros_like(model.encoder.mask_token.grad),
+    )
+
+
+def test_layernorm_conformer_matches_between_train_and_eval_when_dropout_zero() -> None:
+    cfg = load_config("configs/colab_10k_v2.yaml")
+    cfg.model.encoder.dropout = 0.0
+    model = Autoencoder(cfg.model)
+    h0 = torch.randn(2, 512, 50)
+
+    model.train()
+    z_train = model.encoder(h0)
+    model.eval()
+    z_eval = model.encoder(h0)
+
+    assert torch.allclose(z_train, z_eval, atol=1.0e-5)
+
+
+def test_visreg_per_timestep_penalizes_utterance_collapse_and_normalizes_target_rms() -> None:
+    reg = VISReg(VISRegCfg(num_projections=32, mode="per_timestep", utt_weight=0.0))
+    target32 = reg._get_target(32, torch.device("cpu"), torch.float32)
+    assert torch.allclose(target32.square().mean().sqrt(), torch.tensor(1.0), atol=1.0e-5)
+
+    # Identical utterance across batch B=8, varying only along T=16 (positional shortcut).
+    t_pattern = torch.randn(16, 1, 8)
+    collapsed_across_b = t_pattern.expand(16, 8, 8).clone()
+    l_collapsed = reg(collapsed_across_b)
+
+    isotropic = torch.randn(16, 8, 8)
+    l_iso = reg(isotropic)
+    assert l_collapsed.item() > l_iso.item()
+
+
+def test_repeat_crop_eliminates_trailing_zero_padding_on_short_clips() -> None:
+    short = torch.tensor([0.2, -0.4, 0.6], dtype=torch.float32)
+    tiled = _repeat_crop(short, 8)
+    assert tiled.shape == (8,)
+    assert torch.allclose(
+        tiled,
+        torch.tensor([0.2, -0.4, 0.6, 0.2, -0.4, 0.6, 0.2, -0.4], dtype=torch.float32),
+    )
+
+
+def test_online_ctc_probe_detaches_encoder_gradients() -> None:
+    id2ch = ["<blank>", " ", "ক", "খ", "আ"]
+    ch2id = {c: i for i, c in enumerate(id2ch) if i > 0}
+    head = torch.nn.Sequential(torch.nn.LayerNorm(16), torch.nn.Linear(16, len(id2ch)))
+    opt = torch.optim.AdamW(head.parameters(), lr=1.0e-3)
+    probe = _OnlineCTCProbe(
+        id2ch=id2ch,
+        ch2id=ch2id,
+        head=head,
+        opt=opt,
+        device=torch.device("cpu"),
+        val_items=[],
+    )
+
+    z_a = torch.randn(2, 16, 20, requires_grad=True)
+    batch = {
+        "orig_samples": [4800, 9600],  # <= seg_samples=6400 only for item 0
+        "meta": [{"text": "কখ আ"}, {"text": "কখ আ"}],
+    }
+    loss = probe.backward_microbatch(
+        z_a,
+        batch,
+        seg_samples=6400,
+        samples_per_frame=320,
+        grad_accum=1,
+    )
+    assert loss is not None and torch.isfinite(loss)
+    assert z_a.grad is None
+    assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in head.parameters())
+    probe.step(distributed=False)
+
+    assert _ctc_greedy_decode([0, 2, 2, 0, 3, 0, 1, 4, 4], id2ch) == "কখ আ"
+    assert _char_edit_distance("কখ আ", "ক আ") == 1

@@ -1,0 +1,188 @@
+# v2 10k-step validation config for Google Colab (T4 16GB / L4 24GB / A100).
+#
+# Zero-heuristic joint representation + reconstruction design:
+#   - No stop-gradient, no EMA teacher, no distillation, no GAN.
+#   - 50 Hz exact-padded frontend (320 samples/frame -> 150 frames per 3.0s)
+#     with repeat-cropping for short clips (no trailing zero-pad silence frames).
+#   - 8-layer LayerNorm Conformer (no BatchNorm train/eval shift, no mHC,
+#     learnable [MASK] token, 25% single-phoneme 40-100ms feature-only local masking).
+#   - Hybrid 4-layer RoPE Transformer + 2-block Vocos ConvNeXt + FP32 direct complex iSTFT decoder.
+#   - Phase-aware MR-STFT (mag + log-mag + complex=1.0) + Waveform L1 (2.0).
+#   - Global-views-only FP32 per-timestep (G*T', B, P=64) VISReg.
+#   - Separate decoder optimizer & gradient clipping so decoder never starves encoder.
+#   - Detached in-loop online linear CTC probe + held-out validation CER every 500 steps.
+
+run:
+  seed: 42
+  amp: true
+  amp_dtype: bf16                 # Colab notebook auto-switches to fp16 on T4 GPUs
+  out_dir: "runs"
+  hf_repo_id: null                # Override via CLI or HF_MODEL_REPO env var
+  hf_private: true
+  hf_auto_publish: true
+  wandb:
+    enabled: true
+    project: "continuous-latent-ae"
+    name: "v2-50hz-vocos-visreg-10k-bengaliai"
+
+data:
+  sample_rate: 16000
+  segment_seconds: 3.0
+  backend: files
+  train_manifest: "data/manifests/train.jsonl"
+  val_manifest: "data/manifests/val.jsonl"
+  num_workers: 2                  # Safe for 2-vCPU Colab T4; notebook raises to 4 on L4/A100
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+  repeat_short_clips: true        # Repeat short clips instead of zero-padding trailing frames
+
+aug:
+  waveform_aug_global:
+    enabled: true
+    noise_prob: 0.4
+    noise_snr_min: 15.0
+    noise_snr_max: 30.0
+    lowpass_prob: 0.0
+    gain_prob: 0.0                # Keep global amplitude unscaled to match clean recon target
+    gain_min: 1.0
+    gain_max: 1.0
+    clip_prob: 0.0
+  waveform_aug_local:
+    enabled: true
+    noise_prob: 0.6
+    noise_snr_min: 8.0
+    noise_snr_max: 22.0
+    lowpass_prob: 0.15            # Mild high-freq cutoff preserves Bengali consonants/fricatives
+    lowpass_min_freq: 4000.0
+    lowpass_max_freq: 7500.0
+    gain_prob: 0.6
+    gain_min: 0.7
+    gain_max: 1.4
+    clip_prob: 0.1
+    clip_min: 0.5
+  # Single-phoneme feature-level local span masking (40-100 ms at 50 Hz).
+  waveform_aug_local_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  frontend_frame_global_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  frontend_frame_local_mask:
+    enabled: true
+    ratio: 0.25
+    min_span_frames: 2            # 40 ms at 50 Hz
+    max_span_frames: 5            # 100 ms at 50 Hz (single-phoneme spans)
+  decoder_input_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  decoder_input_noise:
+    enabled: false
+    std: 0.0
+
+model:
+  frontend:
+    channels: [128, 256, 384, 512, 512]
+    kernels: [10, 8, 8, 4, 4]
+    strides: [5, 4, 4, 2, 2]      # Product = 320 -> exact 50 Hz @ 16 kHz (150 frames/3s)
+    groups: 4
+    exact_padding: true
+  encoder:
+    encoder_type: conformer
+    d_model: 384
+    n_layers: 8
+    num_heads: 6                  # head_dim = 64
+    feedforward_dim: 1536
+    dropout: 0.1
+    cnn_module_kernel: 15
+    conv_norm: layernorm          # No BatchNorm train/eval shift across masked views
+    use_se: false                 # Allows variable-length inference without 3s chunk seams
+    use_mask_token: true
+    mhc:
+      enabled: false
+  decoder:
+    decoder_type: transformer_istft
+    d_model: 384
+    n_layers: 4
+    num_heads: 6
+    feedforward_dim: 1536
+    convnext_layers: 2
+    convnext_kernel: 7
+    dropout: 0.0
+    istft_n_fft: 640              # Exact 4x COLA with win=640, hop=160 (100 Hz = 2x latent rate)
+    istft_hop_length: 160
+    istft_win_length: 640
+    istft_head: complex           # Direct FP32 (real, imag) iSTFT head without polar phase singularity
+  projector:
+    hidden_dim: 512               # Lean 1-hidden-layer MLP so projector cannot decouple p from z
+    output_dim: 64                # Unbottlenecked P=64 projection space for sliced VISReg
+    n_hidden_layers: 1
+
+loss:
+  recon_type: stft
+  recon_views: global
+  recon_weight: 0.25              # Balanced against O(0.1-1.0) JEPA + VISReg into encoder
+  wav_l1_weight: 2.0              # Direct phase & sample alignment -> positive SI-SDR
+  recon_log_start_step: 10
+  reg_type: visreg
+  stft:
+    fft_sizes: [256, 512, 1024, 2048]
+    hop_ratio: 0.25
+    win_ratio: 1.0
+    center: true
+    window: hann
+    logmag_eps: 1.0e-3
+    sc_weight: 0.1
+    mag_weight: 1.0
+    logmag_weight: 1.0
+    complex_weight: 1.0           # Multi-scale complex phase loss (deterministic, no GAN)
+  jepa:
+    weight: 1.0
+    num_globals: 2
+    num_locals: 2
+    stop_grad_target: false       # Heuristic-free symmetric LeJEPA/VISReg objective
+  visreg:
+    weight: 1.0
+    num_projections: 256
+    mode: per_timestep            # Tests each (global_view, t) across independent utterances B
+    utt_weight: 0.0               # Pure per_timestep avoids Cauchy-Schwarz temporal smoothing
+    global_views_only: true       # Apply VISReg to unmasked global views only
+  adv:
+    enabled: false
+
+optim:
+  lr: 5.0e-4
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  weight_decay: 5.0e-2            # Matches LeJEPA regularization strength
+  grad_clip: 1.0
+  separate_decoder_optim: true
+  decoder_lr: 5.0e-4
+  decoder_weight_decay: 1.0e-4
+  decoder_grad_clip: 2.0
+  scheduler:
+    warmup_steps: 1000
+    total_steps: 10000
+    min_lr_ratio: 0.05
+
+train:
+  batch_size: 32                  # 32 independent utterances per microbatch for per-timestep VISReg
+  grad_accum_steps: 2             # Effective batch = 64 utterances (128 views/microbatch)
+  max_steps: 10000
+  log_interval_steps: 50
+  eval_interval_steps: 2000
+  save_interval_steps: 1000       # Frequent non-blocking HF backup protects against Colab timeouts
+  probe_interval_steps: 500
+  val_batches: 10
+  online_probe:
+    enabled: true
+    lr: 1.0e-3
+    weight_decay: 1.0e-5
+    val_samples: 128
+    max_vocab_rows: 50000

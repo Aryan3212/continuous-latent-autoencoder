@@ -20,13 +20,24 @@ top-level state-dict prefixes:
 
 - `frontend` — `ConvFrontend`, `(B, 1, T) → (B, C, T')`; strided Conv1d,
   GroupNorm, and GELU. Its stride product is samples per encoder frame.
+  `exact_padding: true` uses centered `ceil(L / stride)` padding with zero
+  frame-grid drift (e.g., 50 Hz stride product 320 → exact 150 frames per 3.0s).
 - `encoder` — `Encoder`, `(B, C, T') → (B, D, T')`; macaron FFNs, rotary
   attention, and convolution. `encoder_type` selects Conformer or FastConformer;
   FastConformer adds squeeze-excitation to the convolution branch.
+  `conv_norm` selects `batchnorm` (legacy v1), `layernorm` (per-frame, v2), or
+  `groupnorm`; `use_mask_token: true` replaces masked frames with a learnable
+  `mask_token` parameter before the Conformer stack.
 - `projector` — `Projector`, `(B, D, T') → (B, P, T')`; per-frame MLP and
   BatchNorm for JEPA/Gaussianisation. The decoder and probes consume `z`.
-- `decoder` — `WaveformDecoder`, `(B, D, T') → (B, 1, T)`; interpolation,
-  asymmetrically padded same-length Conv1d, and latent-conditioned FiLM blocks.
+- `decoder` — built via `build_decoder()` in `models/decoder_generator.py`:
+  `decoder_type: conv_film` (`WaveformDecoder`, legacy v1 interpolation +
+  FiLM residual blocks) or `decoder_type: transformer_istft`
+  (`TransformerVocosDecoder`, v2 Pre-LN RoPE Transformer blocks at latent rate
+  + linear interpolation to STFT grid + Vocos ConvNeXt blocks + FP32 `norm_out`
+  and `head` with direct `(real, imag)` `istft_head: complex` or hardened
+  `istft_head: polar` `torch.istft`, inferring `samples_per_frame` dynamically
+  when `target_len=None`).
 
 Supporting modules:
 
@@ -42,16 +53,19 @@ Encoder internals use `(B, T, D)`; model boundaries are channels-first.
 
 ## Training and losses
 
-`losses.py` provides STFT/mel reconstruction, the discriminator spectrogram,
-and adversarial/feature-matching losses. STFT and complex math run in FP32 even
-under FP16/BF16 network autocast.
+`losses.py` provides STFT/mel reconstruction (including optional multi-resolution
+complex STFT L1 via `loss.stft.complex_weight`), the discriminator spectrogram,
+and adversarial/feature-matching losses. STFT, complex math, and VISReg/SIGReg
+Gaussianisation run in FP32 even under FP16/BF16 network autocast.
 
 View construction:
 
-- Globals use `aug.waveform_aug_global`; locals may override it with
-  `aug.waveform_aug_local` and add a waveform-aligned span mask.
-- Local frontend frames can receive an independent span mask and Gaussian noise
-  before the encoder.
+- Globals use `aug.waveform_aug_global` and optional `aug.frontend_frame_global_mask`;
+  locals may override it with `aug.waveform_aug_local` and add a waveform-aligned
+  span mask.
+- Local frontend frames can receive an independent span mask (zeroed or replaced
+  by the encoder's learnable `mask_token` when `model.encoder.use_mask_token=true`)
+  and Gaussian noise before the encoder.
 - Decoder inputs receive their configured independent span mask and Gaussian
   noise regardless of whether global, local, or all views are selected.
 - `loss.recon_views` selects global-view, local-view, or all-view reconstruction
@@ -60,12 +74,27 @@ View construction:
 
 Conceptual generator objective:
 
-`recon_weight·L_recon + jepa_weight·L_jepa + reg_weight·L_reg + adv_weight·λ·L_adv + fm_weight·L_fm`
+`recon_weight·L_recon + wav_l1_weight·L_wav + jepa_weight·L_jepa + reg_weight·L_reg + adv_weight·λ·L_adv + fm_weight·L_fm`
 
-Adversarial terms exist only when `loss.adv.enabled`; adaptive weighting can
-derive `λ` from reconstruction/adversarial gradients at the decoder output.
-Under DDP, regularizer inputs and metrics are global while reported loss remains
-world-size invariant.
+`loss.visreg.mode` selects legacy `pooled` (`N=1`) or v2 `per_timestep`
+(`(V_vis*T', B_global, P)` across independent utterances with unit-RMS-normalized
+finite-batch quantile targets, `global_views_only: true` to regularize unmasked
+global views only, plus optional scale-free `utt_weight`-weighted center+shape
+utterance-mean VISReg on `(V_vis, B_global, P)`, default `0.0` in v2 to avoid
+temporal smoothing).
+`optim.separate_decoder_optim: true` gives `decoder` its own AdamW optimizer
+(zero weight decay on `decoder.head`), cosine schedule, atomic FP16
+`GradScaler` backoff, and gradient clip (`decoder_grad_clip`) independent of
+`(frontend, encoder, projector)`. `train.online_probe.enabled: true` attaches a
+detached in-loop linear CTC probe (`z_a.detach()`) trained on uncropped batch
+items (`orig_samples <= segment_samples`) and logs `probe/online_ctc_loss`,
+`probe/val_cer`, and `probe/val_nonempty_frac` without sending gradients into
+the encoder. `run.hf_auto_publish: true` uploads `last.pt` to Hugging Face Hub
+in one atomic commit via a non-blocking background worker without reloading the
+checkpoint into RAM. Adversarial terms exist only when `loss.adv.enabled`;
+adaptive weighting can derive `λ` from reconstruction/adversarial gradients at
+the decoder output. Under DDP, regularizer inputs and metrics are global while
+reported loss remains world-size invariant.
 
 ## Runtime invariants
 
@@ -99,9 +128,11 @@ optional discriminator optimizer, and profiling.
   assigned samples, and equal selected-sample quota. Static runtime metadata
   records effective batch construction, representation-view count, GPU models,
   and the fixed collapse/isotropy thresholds.
-- There is no in-loop validation. `train.eval_interval_steps`,
-  `train.val_batches`, and `eval.enabled` are currently unused;
-  `data.val_manifest` is metadata for external evaluation.
+- External downstream probes (`train.eval_interval_steps`, `train.val_batches`,
+  `eval.enabled`) are run out-of-loop via `eval/`; when
+  `train.online_probe.enabled` is true, `data.val_manifest` also supplies up to
+  `train.online_probe.val_samples` uncropped held-out clips for live in-loop
+  CTC `probe/val_cer` monitoring.
 
 ## Configuration
 
@@ -109,10 +140,12 @@ optional discriminator optimizer, and profiling.
 loads YAML and dotted overrides. Closed choices use `Literal` fields.
 `DatasetConfig` in `data_loading.py` is a runtime dataclass, not YAML schema.
 
-Full configs: `exp0.yaml`, `exp_3m.yaml`, `exp_3m_gan.yaml`, `large_2kh.yaml`,
-`large_2kh_packed.yaml`, `local_6gb.yaml`, and `local_13gb.yaml`.
-`kaggle_3m_gan.yaml` inherits from `exp_3m_gan.yaml` with Kaggle-specific
-overrides; `large_2kh_packed.yaml` inherits from `large_2kh.yaml` with only
+Full configs: `large_2kh.yaml`, `large_2kh_packed.yaml`,
+`large_2kh_packed_25k.yaml`, and `colab_10k_v2.yaml` (50 Hz LayerNorm Conformer
++ `TransformerVocosDecoder` + per-timestep/utterance FP32 VISReg + separate
+decoder optimizer for 10k-step Google Colab runs on `bengaliai-speech`; paired
+with `colab_train_v2.ipynb`).
+`large_2kh_packed.yaml` inherits from `large_2kh.yaml` with only
 packed-data loader overrides.
 `large_2kh_packed_25k.yaml` is the packed base configuration with only the
 training endpoint reduced to 25k, retaining the original 100k LR horizon.
@@ -130,8 +163,11 @@ IDs for resume compatibility. Every run shares the packed TAR backend, stops at
 shared span-mask construction, and waveform/feature mask application. The
 default `data.backend=files` path is the existing map-style JSONL loader: rows
 require `audio_filepath`, paths resolve per manifest against its directory or
-its parent for `<root>/manifests/`, audio is loaded/resampled with torchaudio,
-mixed to mono, then cropped and padded to fixed length. `data.backend=tar`
+its parent for `<root>/manifests/`, audio is loaded via `soundfile` (with
+`torchaudio.load` fallback) and resampled with torchaudio, mixed to mono, then
+cropped and padded to fixed length (or repeat-tiled when
+`data.repeat_short_clips=true` and `random_crop=True`, while preserving raw
+`orig_samples` and `valid_samples` metadata). `data.backend=tar`
 uses `PackedTarDataset`: it validates producer format v1 descriptors without
 loading `index.jsonl`, deterministically assigns whole uncompressed TAR shards
 uniquely to global `(rank, worker)` consumers, streams adjacent FLAC/JSON pairs,
@@ -308,11 +344,9 @@ same name.
 ## Documentation roles
 
 - `README.md` — human-facing setup and workflows.
-- `SUPERVISOR_RESEARCH_REPORT.md` — concise supervisor-facing snapshot of the
-  configured `large_2kh` architecture, objective, data scale, and evaluation plan.
-- `SUPERVISOR_RESEARCH_REPORT_UPDATED.md` — updated supervisor-facing account
-  of the 170k checkpoint, full downstream results, interpretation, and
-  reproducibility caveats from the supplied experiment log.
+- `TACL_EXPERIMENT_REPORT.md` — audited paper/thesis-ready synthesis of the
+  published 25k/210k evaluation artifacts, including explicit coverage gaps
+  and claims that the current evidence can support.
 - `CODEBASE.md` — current agent-facing map.
 - `CHANGELOG.md` — human-only change history.
 - `docs/ABLATION_LOGGING_REQUIREMENTS.md` — implemented logging and plotting contract
@@ -322,3 +356,48 @@ same name.
   for the TACL evidence package.
 - `docs/ABLATION_RUNS.md` — user-facing serial launch, resume, output-path, and
   multi-GPU instructions for the matched ablation suite.
+- `docs/WANDB_CURVE_EXPORTS.md` / `scripts/export_wandb_raw_curves.py` —
+  read-only, resumable W&B export of exact scalar histories and unsmoothed
+  single-series PDF plots for the ten manuscript runs. The script is run in an
+  isolated W&B environment so it does not resolve the project's CUDA stack.
+- `journal-latex-acl-template/acl_latex.tex` — TACL manuscript source. Two
+  main comparison tables separate the main pretraining run's full-data protocol
+  from the reduced fixed-subset ablations. Each has reconstruction and
+  representation panels including external references. Classification and EER
+  are percentages throughout tables; CER/WER/minDCF remain ratios. The complete
+  reduced comparison includes ESTOI and all available Mimi reconstruction
+  proxies. The earlier incomplete 400-clip matched evaluation is complementary
+  evidence, never filled from reduced results. SI-SDR remains explicitly
+  withheld pending waveform investigation.
+- `journal-latex-acl-template/figures/tikz/ablation_training_curves.tex` —
+  compact unsmoothed appendix comparison of the six matched 25k W&B histories,
+  generated directly from the raw CSV exports.
+
+The manuscript uses the unmodified official TACL submission style and separates
+replication details from complementary tables/figures after references. It omits
+full internal tracking histories, local machine paths, and the historical 170k
+appendix. External adapter revisions, run names, and split fingerprints are
+retained in the manuscript directory's README and canonical evaluation artifacts,
+not the paper. Use “main pretraining run” as the reader-facing name; preserve the
+210,000-step endpoint and 25,000-step matched budget in the methods. The
+author's release intent is code, recipes, and
+checkpoints, without manifests. The main text discloses unresolved SI-SDR and
+provenance limits and keeps the 210k and two 25k evaluation protocols distinct.
+
+`reports/demographic_label_audit.json` records gold-label inventories and a
+training-fold majority reference derived from saved full/reduced predictions,
+with source hashes and fold scores. It contains no new model evaluation. Full
+age has five classes (only two fifties clips), while reduced age has four. The
+selected full-data and every reduced CLAE age macro-F1 are below that reference.
+Do not restore claims of useful age prediction without new supporting evidence.
+
+Figure 1 publication artwork (2026-09-05): `journal-latex-acl-template/figures/tikz/clae_architecture.tex` is the standalone TikZ source; its vector PDF is included by `acl_latex.tex`. The inspected preview is `clae_architecture_v06.png`. Four panels distinguish shared feature extraction, projector objectives, auxiliary reconstruction, and frozen-feature evaluation. Build the figure with XeLaTeX; build the manuscript with pdfLaTeX. Figure QA is recorded in `figures/tikz/QA.md`.
+
+Figure 2 retains the frame-level VISReg mechanism, with explicit center, scale,
+and shape terms matched to `models/visreg.py`; `visreg_adaptation_editorial.png`
+is the revised preview. Figure 3 retains the six matched training histories in
+the complementary appendix; `ablation_training_curves_editorial.png` uses the
+same raw CSV mappings, with no smoothing. Its step axis counts attempted
+training steps; dashed components have zero objective weight. Neither figure
+is evidence of generalization. The abstract is concise and citation-free;
+attribution remains in the introduction and methods.

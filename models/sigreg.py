@@ -53,14 +53,17 @@ class SlicingUnivariateTest(nn.Module):
 
     def forward(self, x: torch.Tensor, step: int) -> torch.Tensor:
         # x: (N, D)
-        with torch.no_grad():
-            gen = self._get_generator(x.device, int(step))
-            A = torch.randn(x.size(-1), self.num_slices, device=x.device, generator=gen)
-            A /= A.norm(p=2, dim=0)
+        autocast_dev = "cuda" if x.device.type == "cuda" else "cpu"
+        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+            x32 = x.float()
+            with torch.no_grad():
+                gen = self._get_generator(x32.device, int(step))
+                A = torch.randn(x32.size(-1), self.num_slices, device=x32.device, dtype=torch.float32, generator=gen)
+                A /= A.norm(p=2, dim=0)
 
-        sliced = x @ A  # (N, M)
-        stats = self.univariate_test(sliced)  # (M,)
-        return stats.mean()
+            sliced = x32 @ A  # (N, M)
+            stats = self.univariate_test(sliced)  # (M,)
+            return stats.mean()
 
 
 class SIGReg(nn.Module):

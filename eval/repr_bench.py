@@ -412,24 +412,58 @@ def _our_encoder_embedder(
 
     sr = int(cfg.data.sample_rate)
     seg_samples = int(round(cfg.data.segment_seconds * sr))
+    stride_product = int(np.prod(cfg.model.frontend.strides))
+    # BatchNorm/SE legacy checkpoints expect fixed segment-length windows; v2
+    # LayerNorm/no-SE checkpoints can encode utterances up to 2x segment length
+    # cleanly without chunking seams, while very long clips (> 2 * seg_samples)
+    # are chunked into seg_samples windows to avoid RoPE extrapolation. In all
+    # modes, trailing zero-padding frames are trimmed before pooling.
+    needs_chunking = (
+        cfg.model.encoder.conv_norm == "batchnorm"
+        or (cfg.model.encoder.encoder_type == "fastconformer" and cfg.model.encoder.use_se)
+    )
 
     @torch.no_grad()
     def embed(wav16k: torch.Tensor) -> np.ndarray:
         wav = _resample(wav16k, TARGET_SR, sr)
-        # The encoder has global attention + BatchNorm and only ever saw
-        # segment-length inputs, so encode in non-overlapping segment windows
-        # and concatenate the frames before pooling (matches eval/common.py).
-        n_chunks = max(1, int(np.ceil(wav.numel() / seg_samples)))
-        pad = n_chunks * seg_samples - wav.numel()
-        if pad > 0:
-            wav = torch.nn.functional.pad(wav, (0, pad))
-        chunks = wav.view(n_chunks, 1, seg_samples).to(DEVICE)  # (n,1,S)
-        h0 = frontend(chunks)
-        z = encoder(h0)              # (n, D, T')
-        z = z.permute(1, 0, 2).reshape(z.size(1), -1)  # (D, n*T')
-        return z.t().float().cpu().numpy()  # (n*T', D) frame features
+        orig_samples = int(wav.numel())
+        if needs_chunking or (seg_samples > 0 and orig_samples > 2 * seg_samples):
+            n_chunks = max(1, int(np.ceil(orig_samples / seg_samples)))
+            pad = n_chunks * seg_samples - orig_samples
+            if pad > 0:
+                wav = torch.nn.functional.pad(wav, (0, pad))
+            chunks = wav.view(n_chunks, 1, seg_samples).to(DEVICE)  # (n,1,S)
+            h0 = frontend(chunks)
+            z = encoder(h0)              # (n, D, T')
+            frames_per_chunk = int(z.size(2))
+            z = z.permute(1, 0, 2).reshape(z.size(1), -1)  # (D, n*T')
+            if needs_chunking:
+                samples_per_frame = seg_samples / max(1, frames_per_chunk)
+                n_valid = min(int(z.size(1)), max(1, int(np.ceil(orig_samples / samples_per_frame))))
+            else:
+                n_valid = min(int(z.size(1)), max(1, int(np.ceil(orig_samples / stride_product))))
+            z = z[:, :n_valid]
+        else:
+            x = wav.view(1, 1, orig_samples).to(DEVICE)
+            h0 = frontend(x)
+            z = encoder(h0).squeeze(0)   # (D, T')
+            n_valid = min(int(z.size(1)), max(1, int(np.ceil(orig_samples / stride_product))))
+            z = z[:, :n_valid]
+        return z.t().float().cpu().numpy()  # (T_valid, D) frame features
 
-    return Embedder(name=name, fn=embed, spec=model_spec(name))
+    base_spec = model_spec(name)
+    resolved_spec = ModelSpec(
+        name=base_spec.name,
+        repo=base_spec.repo,
+        revision=base_spec.revision,
+        feature_layer=base_spec.feature_layer,
+        native_sample_rate=sr,
+        frame_rate_hz=float(sr) / float(stride_product),
+        component=base_spec.component,
+        supports_asr_probe=base_spec.supports_asr_probe,
+        reported_params=base_spec.reported_params,
+    )
+    return Embedder(name=name, fn=embed, spec=resolved_spec)
 
 
 def _resolve_our_ckpt(ckpt: Optional[str]) -> str:
@@ -503,7 +537,7 @@ def _hf_hidden_state_embedder(name: str, repo: str) -> Embedder:
         hs = out.last_hidden_state  # (1, T, D)
         return hs.squeeze(0).float().cpu().numpy()  # (T, D) frame features
 
-    return Embedder(name=name, fn=embed, spec=model_spec(name))
+    return Embedder(name=name, fn=embed, spec=spec)
 
 
 @dataclass(frozen=True)
@@ -902,6 +936,35 @@ def _pool(frames: np.ndarray, mode: str) -> np.ndarray:
     raise ValueError(f"unknown pool mode {mode!r}")
 
 
+def _resolve_our_spec(name: str, ckpt_path: str) -> ModelSpec:
+    """Resolve dynamic sample rate and frame rate from our checkpoint metadata."""
+    base_spec = model_spec(name)
+    if not ckpt_path or not Path(ckpt_path).is_file():
+        return base_spec
+    state = torch.load(ckpt_path, map_location="cpu")
+    cfg_data = state.get("cfg") if isinstance(state, dict) else None
+    if not isinstance(cfg_data, dict):
+        return base_spec
+    try:
+        sr = int(cfg_data["data"]["sample_rate"])
+        stride_product = int(np.prod(cfg_data["model"]["frontend"]["strides"]))
+    except (KeyError, TypeError, ValueError):
+        return base_spec
+    if sr <= 0 or stride_product <= 0:
+        return base_spec
+    return ModelSpec(
+        name=base_spec.name,
+        repo=base_spec.repo,
+        revision=base_spec.revision,
+        feature_layer=base_spec.feature_layer,
+        native_sample_rate=sr,
+        frame_rate_hz=float(sr) / float(stride_product),
+        component=base_spec.component,
+        supports_asr_probe=base_spec.supports_asr_probe,
+        reported_params=base_spec.reported_params,
+    )
+
+
 def extract_pools(
     name: str,
     utts: List[Utterance],
@@ -931,6 +994,7 @@ def extract_pools(
     resolved_ckpt = ckpt
     if name in {"ours", "ours_random"}:
         resolved_ckpt = _resolve_our_ckpt(ckpt)
+        spec = _resolve_our_spec(name, resolved_ckpt)
 
     ckpt_identity = ""
     if resolved_ckpt:
@@ -958,6 +1022,8 @@ def extract_pools(
             "audio_fingerprint": audio_fingerprint,
             "target_sr": TARGET_SR,
         }
+        if name in {"ours", "ours_random"}:
+            payload["frame_rate_hz"] = spec.frame_rate_hz
         if name == "ours_random":
             payload["random_seed"] = random_seed
         cache_hash = hashlib.sha256(
@@ -992,6 +1058,7 @@ def extract_pools(
         ckpt=resolved_ckpt,
         random_seed=random_seed,
     )
+    resolved_emb_spec = getattr(emb, "spec", spec)
     vecs: Dict[str, List[np.ndarray]] = {pool: [] for pool in missing}
     for i, u in enumerate(utts):
         frames = emb.fn(u.wav)
@@ -1022,7 +1089,7 @@ def extract_pools(
             "X": X,
             "speakers": speakers,
             "ids": ids,
-            "spec": spec,
+            "spec": resolved_emb_spec,
         }
     return results
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
 import os
@@ -25,6 +26,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from data_loading import (
     apply_frame_mask,
@@ -184,10 +186,307 @@ def maybe_init_wandb(cfg: Config, run_id: str, run_dir: str, resume: bool = Fals
         project=wb.project,
         name=wb.name or run_id,
         id=run_id,
-        resume="allow" if resume else None,
+        resume="allow",
         dir=run_dir,
         config=cfg.model_dump(),
     )
+
+
+def _ctc_greedy_decode(pred_ids: list[int], id2ch: list[str]) -> str:
+    chars: list[str] = []
+    prev = -1
+    for idx in pred_ids:
+        if idx != 0 and idx != prev and 0 < idx < len(id2ch):
+            chars.append(id2ch[idx])
+        prev = idx
+    return "".join(chars)
+
+
+def _char_edit_distance(ref: str, hyp: str) -> int:
+    if ref == hyp:
+        return 0
+    n, m = len(ref), len(hyp)
+    if n == 0:
+        return m
+    if m == 0:
+        return n
+    prev = list(range(m + 1))
+    curr = [0] * (m + 1)
+    for i in range(1, n + 1):
+        curr[0] = i
+        rc = ref[i - 1]
+        for j in range(1, m + 1):
+            cost = 0 if rc == hyp[j - 1] else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev, curr = curr, prev
+    return prev[m]
+
+
+class _OnlineCTCProbe:
+    """Detached in-loop linear CTC probe on encoder latents z."""
+
+    def __init__(
+        self,
+        *,
+        id2ch: list[str],
+        ch2id: dict[str, int],
+        head: torch.nn.Sequential,
+        opt: torch.optim.AdamW,
+        device: torch.device,
+        val_items: list[tuple[torch.Tensor, int, str]],
+    ) -> None:
+        self.id2ch = id2ch
+        self.ch2id = ch2id
+        self.head = head
+        self.opt = opt
+        self.device = device
+        self.val_items = val_items
+
+    @classmethod
+    def from_config(
+        cls,
+        cfg: Config,
+        *,
+        device: torch.device,
+        is_main: bool,
+        seg_samples: int,
+        samples_per_frame: int,
+    ) -> "_OnlineCTCProbe | None":
+        pcfg = cfg.train.online_probe
+        if not pcfg.enabled:
+            return None
+        dcfg = cfg.data
+        texts: list[str] = []
+        if dcfg.backend == "files" and pathlib.Path(dcfg.train_manifest).is_file():
+            scanned = 0
+            with open(dcfg.train_manifest, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if scanned >= pcfg.max_vocab_rows:
+                        break
+                    scanned += 1
+                    row = json.loads(line)
+                    t = row.get("text") if isinstance(row, dict) else None
+                    if isinstance(t, str) and t.strip():
+                        texts.append(t)
+        chars = sorted({c for t in texts for c in t.lower() if c != "\n"})
+        if len(chars) < 2:
+            if is_main:
+                print(
+                    "[probe] WARNING: no transcripts found in train_manifest; "
+                    "disabling online CTC probe.",
+                    flush=True,
+                )
+            return None
+        id2ch = ["<blank>"] + chars
+        ch2id = {c: i + 1 for i, c in enumerate(chars)}
+        d_model = cfg.model.encoder.d_model
+        head = torch.nn.Sequential(
+            torch.nn.LayerNorm(d_model),
+            torch.nn.Linear(d_model, len(id2ch)),
+        ).to(device)
+        opt = torch.optim.AdamW(
+            head.parameters(),
+            lr=pcfg.lr,
+            weight_decay=pcfg.weight_decay,
+        )
+        val_items: list[tuple[torch.Tensor, int, str]] = []
+        if is_main and dcfg.val_manifest and pathlib.Path(dcfg.val_manifest).is_file():
+            val_ds = AudioDataset(
+                DatasetConfig(
+                    manifest=dcfg.val_manifest,
+                    sample_rate=dcfg.sample_rate,
+                    segment_seconds=dcfg.segment_seconds,
+                    random_crop=False,
+                    repeat_short_clips=False,
+                )
+            )
+            min_orig = 0.5 * dcfg.sample_rate
+            for idx in range(len(val_ds)):
+                if len(val_items) >= pcfg.val_samples:
+                    break
+                meta_row = val_ds.items[idx]
+                raw_text = meta_row.get("text") if isinstance(meta_row, dict) else None
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    continue
+                encoded_text = [ch2id[c] for c in raw_text.lower() if c in ch2id]
+                if not encoded_text:
+                    continue
+                try:
+                    sample = val_ds[idx]
+                except Exception:
+                    continue
+                orig_samples = int(sample["orig_samples"])
+                valid_samples = int(sample["valid_samples"])
+                if not (min_orig <= orig_samples <= seg_samples):
+                    continue
+                if len(encoded_text) > max(1, math.ceil(orig_samples / samples_per_frame)):
+                    continue
+                ref_text = "".join(c for c in raw_text.lower() if c != "\n")
+                if not ref_text.strip():
+                    continue
+                val_items.append((sample["wav"].detach().cpu(), valid_samples, ref_text))
+        if is_main:
+            print(
+                f"[probe] online CTC probe enabled: vocab_size={len(id2ch)}, "
+                f"val_samples={len(val_items)}",
+                flush=True,
+            )
+        return cls(
+            id2ch=id2ch,
+            ch2id=ch2id,
+            head=head,
+            opt=opt,
+            device=device,
+            val_items=val_items,
+        )
+
+    def encode_text(self, text: str) -> list[int]:
+        return [self.ch2id[c] for c in text.lower() if c in self.ch2id]
+
+    def zero_grad(self) -> None:
+        self.opt.zero_grad(set_to_none=True)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "head": self.head.state_dict(),
+            "optimizer": self.opt.state_dict(),
+            "id2ch": list(self.id2ch),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.head.load_state_dict(state["head"], strict=True)
+        self.opt.load_state_dict(state["optimizer"])
+
+    def backward_microbatch(
+        self,
+        z_a: torch.Tensor,
+        batch: dict[str, Any],
+        *,
+        seg_samples: int,
+        samples_per_frame: int,
+        grad_accum: int,
+    ) -> torch.Tensor | None:
+        if "orig_samples" not in batch or "meta" not in batch:
+            return None
+        z_probe = z_a.detach().float()
+        orig_list = batch["orig_samples"]
+        metas = batch["meta"]
+        t_max = z_probe.size(-1)
+        valid_idx: list[int] = []
+        in_lens: list[int] = []
+        tgt_lens: list[int] = []
+        flat_targets: list[int] = []
+        for b in range(z_probe.size(0)):
+            orig_s = int(orig_list[b])
+            if not (0 < orig_s <= seg_samples):
+                continue
+            meta_b = metas[b]
+            raw_text = meta_b.get("text") if isinstance(meta_b, dict) else None
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                continue
+            target_ids = self.encode_text(raw_text)
+            if not target_ids:
+                continue
+            t_valid = min(t_max, max(1, math.ceil(orig_s / samples_per_frame)))
+            if t_valid < len(target_ids):
+                continue
+            valid_idx.append(b)
+            in_lens.append(t_valid)
+            tgt_lens.append(len(target_ids))
+            flat_targets.extend(target_ids)
+        if not valid_idx:
+            return None
+        self.head.train()
+        with torch.amp.autocast("cuda", enabled=False):
+            idx_t = torch.tensor(valid_idx, device=self.device, dtype=torch.long)
+            x_sub = z_probe.index_select(0, idx_t).transpose(1, 2).contiguous()
+            logits = self.head(x_sub)
+            log_probs = F.log_softmax(logits, dim=-1).transpose(0, 1).contiguous()
+            targets_1d = torch.tensor(flat_targets, device=self.device, dtype=torch.long)
+            input_lengths = torch.tensor(in_lens, device=self.device, dtype=torch.long)
+            target_lengths = torch.tensor(tgt_lens, device=self.device, dtype=torch.long)
+            ctc_loss = F.ctc_loss(
+                log_probs,
+                targets_1d,
+                input_lengths,
+                target_lengths,
+                blank=0,
+                zero_infinity=True,
+            )
+        if torch.isfinite(ctc_loss):
+            (ctc_loss / grad_accum).backward()
+            return ctc_loss.detach()
+        return None
+
+    def step(self, *, distributed: bool) -> None:
+        has_local = any(p.grad is not None for p in self.head.parameters())
+        if distributed:
+            active_ranks = torch.tensor(
+                [1.0 if has_local else 0.0], device=self.device, dtype=torch.float32
+            )
+            dist.all_reduce(active_ranks, op=dist.ReduceOp.SUM)
+            n_active = active_ranks.item()
+            if n_active == 0.0:
+                self.opt.zero_grad(set_to_none=True)
+                return
+            for p in self.head.parameters():
+                if p.grad is None:
+                    p.grad = torch.zeros_like(p)
+                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                p.grad.div_(n_active)
+        elif not has_local:
+            return
+        torch.nn.utils.clip_grad_norm_(self.head.parameters(), 5.0)
+        self.opt.step()
+        self.opt.zero_grad(set_to_none=True)
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        *,
+        frontend: torch.nn.Module,
+        encoder: torch.nn.Module,
+        samples_per_frame: int,
+        amp_dtype: torch.dtype,
+        use_amp: bool,
+    ) -> dict[str, float]:
+        if not self.val_items:
+            return {}
+        was_head_train = self.head.training
+        self.head.eval()
+        total_char_edits = 0
+        total_ref_chars = 0
+        nonempty_count = 0
+        try:
+            for start in range(0, len(self.val_items), 32):
+                chunk = self.val_items[start : start + 32]
+                wav_b = (
+                    torch.stack([it[0] for it in chunk], dim=0)
+                    .unsqueeze(1)
+                    .to(self.device, non_blocking=True)
+                )
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    z_val = encoder(frontend(wav_b)).float()
+                with torch.amp.autocast("cuda", enabled=False):
+                    logits = self.head(z_val.transpose(1, 2).contiguous())
+                pred_batch = logits.argmax(dim=-1).cpu().tolist()
+                t_total = z_val.size(-1)
+                for (_, valid_s, ref_text), pred_ids in zip(chunk, pred_batch):
+                    t_valid = min(t_total, max(1, math.ceil(valid_s / samples_per_frame)))
+                    hyp = _ctc_greedy_decode(pred_ids[:t_valid], self.id2ch)
+                    if hyp.strip():
+                        nonempty_count += 1
+                    total_char_edits += _char_edit_distance(ref_text, hyp)
+                    total_ref_chars += len(ref_text)
+        finally:
+            self.head.train(was_head_train)
+        return {
+            "probe/val_cer": float(total_char_edits) / max(1, total_ref_chars),
+            "probe/val_nonempty_frac": float(nonempty_count) / max(1, len(self.val_items)),
+        }
 
 
 def save_checkpoint(
@@ -197,11 +496,13 @@ def save_checkpoint(
     data_epoch: int | None,
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
+    optimizer_dec: torch.optim.Optimizer | None = None,
     scaler: torch.cuda.amp.GradScaler | None,
     cfg: Config,
     disc: torch.nn.Module | None = None,
     optimizer_d: torch.optim.Optimizer | None = None,
     scaler_d: torch.cuda.amp.GradScaler | None = None,
+    online_probe: _OnlineCTCProbe | None = None,
     diagnostic_counters: dict[str, int] | None = None,
 ) -> None:
     p = pathlib.Path(path)
@@ -214,27 +515,75 @@ def save_checkpoint(
         "cfg": cfg.model_dump(),
         "diagnostic_counters": diagnostic_counters or {},
     }
+    if optimizer_dec is not None:
+        payload["optimizer_dec"] = optimizer_dec.state_dict()
     if data_epoch is not None:
         payload["data_epoch"] = data_epoch
     if disc is not None:
         payload["disc"] = _unwrap(disc).state_dict()
         payload["optimizer_d"] = optimizer_d.state_dict() if optimizer_d is not None else None
         payload["scaler_d"] = scaler_d.state_dict() if scaler_d is not None else None
+    if online_probe is not None:
+        payload["online_probe"] = online_probe.state_dict()
     tmp = p.with_suffix(".tmp")
     torch.save(payload, str(tmp))
     tmp.rename(p)
+
+
+def _maybe_publish_hf(cfg: Config, ckpt_path: pathlib.Path, step: int) -> None:
+    """Best-effort checkpoint push to Hugging Face Hub when enabled."""
+    if not cfg.run.hf_auto_publish:
+        return
+    repo_id = cfg.run.hf_repo_id or os.environ.get("HF_MODEL_REPO")
+    if not repo_id:
+        print(
+            "[train] WARNING: run.hf_auto_publish=true but neither run.hf_repo_id nor HF_MODEL_REPO is set; skipping HF push.",
+            flush=True,
+        )
+        return
+    if not os.environ.get("HF_TOKEN"):
+        print(
+            "[train] WARNING: run.hf_auto_publish=true but HF_TOKEN is not set; skipping HF push.",
+            flush=True,
+        )
+        return
+    try:
+        from scripts.housekeeping import publish_checkpoint
+
+        cfg_dict = cfg.model_dump()
+        try:
+            publish_checkpoint(
+                ckpt_path=ckpt_path,
+                repo_id=repo_id,
+                commit_message=f"auto-publish step={step}",
+                private=cfg.run.hf_private,
+                step=step,
+                cfg_dict=cfg_dict,
+            )
+        except TypeError:
+            publish_checkpoint(
+                ckpt_path=ckpt_path,
+                repo_id=repo_id,
+                commit_message=f"auto-publish step={step}",
+                private=cfg.run.hf_private,
+            )
+    except Exception as exc:
+        print(f"[train] WARNING: HF checkpoint publish failed at step {step}: {exc}", flush=True)
 
 
 def _global_local_jepa_loss(
     p_cat: torch.Tensor,
     num_globals: int,
     num_locals: int,
+    stop_grad_target: bool = False,
 ) -> torch.Tensor:
     """Simplified JEPA loss: uniform MSE on all frames.
 
-    Asymmetric global/local recipe (DINO-style):
+    Asymmetric global/local recipe (DINO/LeJEPA-style):
       - The per-frame center is computed from globals only (anchor).
       - All local frames are pulled toward this center uniformly.
+      - When ``stop_grad_target=False`` (default), gradients flow through
+        globals as in LeJEPA (zero stop-gradient heuristic).
 
     p_cat: (V*B, P, T'), V = num_globals + num_locals.
            First num_globals*B rows are globals, rest are locals.
@@ -245,11 +594,13 @@ def _global_local_jepa_loss(
     VB, D, T = p_cat.shape
     B = VB // V
 
-    p = p_cat.view(V, B, D, T)
+    p = p_cat.float().view(V, B, D, T)
     p_g = p[:G]
     p_l = p[G:]
 
     center = p_g.mean(dim=0, keepdim=True)
+    if stop_grad_target:
+        center = center.detach()
 
     l_global = (p_g - center).pow(2).mean()
     l_jepa = (p_l - center).pow(2).mean()
@@ -363,14 +714,19 @@ def _restore_checkpoint(
     *,
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
+    optimizer_dec: torch.optim.Optimizer | None,
     scaler: torch.cuda.amp.GradScaler,
     disc: torch.nn.Module | None,
     optimizer_d: torch.optim.Optimizer | None,
     scaler_d: torch.cuda.amp.GradScaler | None,
+    online_probe: _OnlineCTCProbe | None = None,
+    is_main: bool = True,
 ) -> tuple[int, _ScheduleInputs | None, int | None, dict[str, int]]:
     state = torch.load(path, map_location="cpu")
     model.load_state_dict(state["model"], strict=True)
     optimizer.load_state_dict(state["optimizer"])
+    if optimizer_dec is not None and state.get("optimizer_dec") is not None:
+        optimizer_dec.load_state_dict(state["optimizer_dec"])
     if state.get("scaler") and scaler.is_enabled():
         scaler.load_state_dict(state["scaler"])
     if disc is not None and state.get("disc") is not None:
@@ -379,6 +735,24 @@ def _restore_checkpoint(
             optimizer_d.load_state_dict(state["optimizer_d"])
         if state.get("scaler_d") and scaler_d is not None and scaler_d.is_enabled():
             scaler_d.load_state_dict(state["scaler_d"])
+    if online_probe is not None:
+        probe_state = state.get("online_probe")
+        if probe_state is None:
+            if is_main:
+                print(
+                    "[probe] WARNING: checkpoint has no online_probe state; "
+                    "starting online CTC probe fresh.",
+                    flush=True,
+                )
+        elif probe_state.get("id2ch") != online_probe.id2ch:
+            if is_main:
+                print(
+                    "[probe] WARNING: checkpoint online_probe vocab differs from current "
+                    "train_manifest; skipping online_probe restore.",
+                    flush=True,
+                )
+        else:
+            online_probe.load_state_dict(probe_state)
     saved_data_epoch = state.get("data_epoch")
     if saved_data_epoch is not None and (
         not isinstance(saved_data_epoch, int)
@@ -500,6 +874,7 @@ def main() -> None:
                 sample_rate=dcfg.sample_rate,
                 segment_seconds=dcfg.segment_seconds,
                 random_crop=True,
+                repeat_short_clips=dcfg.repeat_short_clips,
             )
         )
         # DistributedSampler shards the data across ranks under DDP; set_epoch (in
@@ -601,6 +976,7 @@ def main() -> None:
     aug_global_cfg = cfg.aug.waveform_aug_global
     aug_local_cfg = cfg.aug.waveform_aug_local or aug_global_cfg
     wave_mask_cfg = cfg.aug.waveform_aug_local_mask
+    frontend_global_mask_cfg = cfg.aug.frontend_frame_global_mask
     frontend_mask_cfg = cfg.aug.frontend_frame_local_mask
     frontend_noise_cfg = cfg.aug.frontend_frame_noise
     decoder_mask_cfg = cfg.aug.decoder_input_mask
@@ -619,18 +995,58 @@ def main() -> None:
 
     # Optim
     ocfg = cfg.optim
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=ocfg.lr,
-        betas=tuple(ocfg.betas),
-        eps=ocfg.eps,
-        weight_decay=ocfg.weight_decay,
-    )
+    if ocfg.separate_decoder_optim:
+        repr_params = (
+            list(model.frontend.parameters())
+            + list(model.encoder.parameters())
+            + list(model.projector.parameters())
+        )
+        dec_params = list(model.decoder.parameters())
+        dec_head_params = [
+            p for n, p in model.decoder.named_parameters() if n.startswith("head.")
+        ]
+        dec_head_ids = {id(p) for p in dec_head_params}
+        dec_body_params = [p for p in dec_params if id(p) not in dec_head_ids]
+        optimizer = torch.optim.AdamW(
+            repr_params,
+            lr=ocfg.lr,
+            betas=tuple(ocfg.betas),
+            eps=ocfg.eps,
+            weight_decay=ocfg.weight_decay,
+        )
+        dec_base_lr = ocfg.decoder_lr if ocfg.decoder_lr is not None else ocfg.lr
+        # Keep zero weight decay on decoder.head so polar phase (cos_raw, sin_raw)
+        # is never shrunk toward the origin where 1/norm amplifies gradients.
+        dec_param_groups = [
+            {"params": dec_body_params, "weight_decay": ocfg.decoder_weight_decay},
+        ]
+        if dec_head_params:
+            dec_param_groups.append({"params": dec_head_params, "weight_decay": 0.0})
+        optimizer_dec: torch.optim.Optimizer | None = torch.optim.AdamW(
+            dec_param_groups,
+            lr=dec_base_lr,
+            betas=tuple(ocfg.betas),
+            eps=ocfg.eps,
+        )
+    else:
+        repr_params = []
+        dec_params = []
+        dec_base_lr = ocfg.lr
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=ocfg.lr,
+            betas=tuple(ocfg.betas),
+            eps=ocfg.eps,
+            weight_decay=ocfg.weight_decay,
+        )
+        optimizer_dec = None
 
     schedule_inputs = _schedule_inputs(cfg)
 
     use_amp = cfg.run.amp
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    # GradScaler is only needed for FP16 (e.g., T4 GPUs); BF16 has FP32 exponent range.
+    scaler_enabled = use_amp and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
 
     # Discriminator optimizer + scaler (constant LR; HiFi-GAN AdamW betas).
     optimizer_d = None
@@ -643,7 +1059,15 @@ def main() -> None:
             eps=ocfg.eps,
             weight_decay=ocfg.weight_decay,
         )
-        scaler_d = torch.amp.GradScaler("cuda", enabled=use_amp)
+        scaler_d = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+
+    online_probe = _OnlineCTCProbe.from_config(
+        cfg,
+        device=device,
+        is_main=is_main,
+        seg_samples=_seg_samples,
+        samples_per_frame=samples_per_frame,
+    )
 
     step = 0
     saved_schedule_inputs: _ScheduleInputs | None = None
@@ -654,21 +1078,43 @@ def main() -> None:
             args.resume,
             model=model,
             optimizer=optimizer,
+            optimizer_dec=optimizer_dec,
             scaler=scaler,
             disc=disc,
             optimizer_d=optimizer_d,
             scaler_d=scaler_d,
+            online_probe=online_probe,
+            is_main=is_main,
         )
         if is_main and saved_schedule_inputs is not None:
             _warn_schedule_change(saved_schedule_inputs, schedule_inputs)
 
+    if is_dist and online_probe is not None:
+        for _p in online_probe.head.parameters():
+            dist.broadcast(_p.data, src=0)
+
+    completed_steps = max(
+        0, step - saved_diagnostic_counters.get("amp_skipped_updates_total", 0)
+    )
     scheduler = _build_scheduler(
         optimizer,
         base_lr=schedule_inputs.lr,
         warmup_steps=schedule_inputs.warmup_steps,
         total_steps=schedule_inputs.total_steps,
         min_lr_ratio=schedule_inputs.min_lr_ratio,
-        completed_steps=step,
+        completed_steps=completed_steps,
+    )
+    scheduler_dec = (
+        _build_scheduler(
+            optimizer_dec,
+            base_lr=dec_base_lr,
+            warmup_steps=schedule_inputs.warmup_steps,
+            total_steps=schedule_inputs.total_steps,
+            min_lr_ratio=schedule_inputs.min_lr_ratio,
+            completed_steps=completed_steps,
+        )
+        if optimizer_dec is not None
+        else None
     )
     # Wrap param-bearing submodules in DDP AFTER any resume-load (so the clean
     # single-GPU checkpoint format loads into the raw modules). The Gaussianisation
@@ -692,18 +1138,28 @@ def main() -> None:
     max_steps = cfg.train.max_steps
     grad_accum = cfg.train.grad_accum_steps
     grad_clip = cfg.optim.grad_clip
+    dec_grad_clip = (
+        cfg.optim.decoder_grad_clip
+        if cfg.optim.decoder_grad_clip is not None
+        else grad_clip
+    )
 
     jcfg = cfg.loss.jepa
     jepa_w = jcfg.weight
+    jepa_stop_grad = jcfg.stop_grad_target
     num_globals = jcfg.num_globals
     num_locals = jcfg.num_locals
     num_views = num_globals + num_locals
     reg_w = cfg.loss.sigreg.weight if reg_type == "sigreg" else cfg.loss.visreg.weight
+    visreg_mode = cfg.loss.visreg.mode
+    visreg_utt_w = cfg.loss.visreg.utt_weight
+    visreg_global_only = cfg.loss.visreg.global_views_only
     # The Gaussianisation loss is gathered across ranks (see loop); DDP averages
     # gradients by 1/W, so scaling its term by world_size restores the single-GPU
     # full-batch gradient.
     reg_scale = float(world_size)
     recon_w = cfg.loss.recon_weight
+    wav_l1_w = cfg.loss.wav_l1_weight
     recon_views = cfg.loss.recon_views
     recon_log_start = cfg.loss.recon_log_start_step
     adv_w = acfg.adv_weight
@@ -768,6 +1224,12 @@ def main() -> None:
                 f"using legacy step-seeded data_epoch={data_epoch}.",
                 flush=True,
             )
+    hf_upload_executor = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        if (is_main and cfg.run.hf_auto_publish)
+        else None
+    )
+
     if train_sampler is not None:
         train_sampler.set_epoch(epoch)
     train_it = iter(train_dl)
@@ -793,8 +1255,12 @@ def main() -> None:
                 )
             break
         optimizer.zero_grad(set_to_none=True)
+        if optimizer_dec is not None:
+            optimizer_dec.zero_grad(set_to_none=True)
         if optimizer_d is not None:
             optimizer_d.zero_grad(set_to_none=True)
+        if online_probe is not None:
+            online_probe.zero_grad()
 
         total_loss = torch.tensor(0.0, device=device)
 
@@ -820,68 +1286,135 @@ def main() -> None:
             wav_a = batch["wav"]  # (B,1,T)
 
             wav_a = wav_a.to(device, non_blocking=True)
+            B = wav_a.size(0)
+            sr = dcfg.sample_rate
+
+            # Build waveform views in FP32 outside autocast so FIR low-pass
+            # filtering and SNR noise scaling stay numerically exact on FP16 GPUs.
+            view_wavs = [
+                apply_waveform_augment(wav_a, sr, aug_global_cfg)
+                for _ in range(num_globals)
+            ]
+            wave_masks = (
+                make_span_masks(num_locals * B, n_frames_per_segment, wave_mask_cfg).to(
+                    device, non_blocking=True
+                )
+                if wave_mask_cfg.enabled
+                else None
+            )
+            for li in range(num_locals):
+                aug = apply_waveform_augment(wav_a, sr, aug_local_cfg)
+                if wave_masks is not None:
+                    chunk_mask = wave_masks[li * B:(li + 1) * B]
+                    aug = apply_waveform_chunk_mask(aug, chunk_mask, samples_per_frame)
+                view_wavs.append(aug)
+            wav_cat = torch.cat(view_wavs, dim=0)                 # (V*B, 1, T_wav)
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                B = wav_a.size(0)
-                sr = dcfg.sample_rate
-
-                view_wavs = [
-                    apply_waveform_augment(wav_a, sr, aug_global_cfg)
-                    for _ in range(num_globals)
-                ]
-                wave_masks = make_span_masks(
-                    num_locals * B, n_frames_per_segment, wave_mask_cfg
-                ).to(device, non_blocking=True)
-                for li in range(num_locals):
-                    aug = apply_waveform_augment(wav_a, sr, aug_local_cfg)
-                    chunk_mask = wave_masks[li * B:(li + 1) * B]
-                    view_wavs.append(
-                        apply_waveform_chunk_mask(aug, chunk_mask, samples_per_frame)
-                    )
-                wav_cat = torch.cat(view_wavs, dim=0)                 # (V*B, 1, T_wav)
 
                 h0_cat = model.frontend(wav_cat)
                 g = num_globals * B
                 n_local = num_locals * B
-                if frontend_mask_cfg.enabled or frontend_noise_cfg.enabled:
-                    local_h0 = h0_cat[g:]
-                    if frontend_mask_cfg.enabled:
-                        feature_masks = make_span_masks(
-                            n_local, h0_cat.size(-1), frontend_mask_cfg
+                t_frames = h0_cat.size(-1)
+                use_mask_token = cfg.model.encoder.use_mask_token
+                enc_frame_mask: torch.Tensor | None = None
+                if (
+                    frontend_global_mask_cfg.enabled
+                    or frontend_mask_cfg.enabled
+                    or frontend_noise_cfg.enabled
+                ):
+                    global_masks = (
+                        make_span_masks(g, t_frames, frontend_global_mask_cfg)
+                        if frontend_global_mask_cfg.enabled
+                        else None
+                    )
+                    local_masks = (
+                        make_span_masks(n_local, t_frames, frontend_mask_cfg)
+                        if frontend_mask_cfg.enabled
+                        else None
+                    )
+                    if use_mask_token and (global_masks is not None or local_masks is not None):
+                        g_m = (
+                            global_masks
+                            if global_masks is not None
+                            else torch.zeros((g, t_frames), dtype=torch.float32)
                         )
-                        local_h0 = apply_frame_mask(local_h0, feature_masks)
+                        l_m = (
+                            local_masks
+                            if local_masks is not None
+                            else torch.zeros((n_local, t_frames), dtype=torch.float32)
+                        )
+                        enc_frame_mask = torch.cat((g_m, l_m), dim=0).to(
+                            device=device, non_blocking=True
+                        )
+                    else:
+                        global_h0 = h0_cat[:g]
+                        local_h0 = h0_cat[g:]
+                        if global_masks is not None:
+                            global_h0 = apply_frame_mask(global_h0, global_masks)
+                        if local_masks is not None:
+                            local_h0 = apply_frame_mask(local_h0, local_masks)
+                        h0_cat = torch.cat((global_h0, local_h0), dim=0)
+
                     if frontend_noise_cfg.enabled:
-                        local_h0 = local_h0 + frontend_noise_cfg.std * torch.randn_like(
-                            local_h0
+                        local_h0 = h0_cat[g:] + frontend_noise_cfg.std * torch.randn_like(
+                            h0_cat[g:]
                         )
-                    h0_cat = torch.cat((h0_cat[:g], local_h0), dim=0)
-                z_cat = model.encoder(h0_cat)                         # (V*B, D, T')
-                p_cat = model.projector(z_cat)                        # (V*B, P, T')
+                        h0_cat = torch.cat((h0_cat[:g], local_h0), dim=0)
+
+                if enc_frame_mask is not None:
+                    z_cat = model.encoder(h0_cat, frame_mask=enc_frame_mask)  # (V*B, D, T')
+                else:
+                    z_cat = model.encoder(h0_cat)                             # (V*B, D, T')
+                p_cat = model.projector(z_cat)                                # (V*B, P, T')
 
                 l_jepa = _global_local_jepa_loss(
                     p_cat,
                     num_globals=num_globals,
                     num_locals=num_locals,
+                    stop_grad_target=jepa_stop_grad,
                 )
 
-                # ---- Gaussianisation loss (frame-level, on projector output) ---
-                # Reshape p_cat (V*B, P, T') -> (T'*V*B, P) so the loss treats
-                # each (frame, view, sample) triple as an independent point.
+                # ---- Gaussianisation loss (on projector output) ---------------
                 D_lat = p_cat.size(1)
                 sig_input = p_cat.permute(2, 0, 1)                # (T', V*B, P)
                 sig_flat = sig_input.reshape(-1, D_lat)           # (T'*V*B, P)
-                # Gather across ranks so the estimate (and its ×N scaling) uses
-                # the GLOBAL batch, matching single-GPU. Only the local slot
-                # carries grad; DDP + reg_scale (×W) restore the single-GPU
-                # gradient magnitude.
-                sig_global = _gather_with_grad(sig_flat, world_size, rank)
                 if reg_type == "sigreg":
+                    sig_global = _gather_with_grad(sig_flat, world_size, rank)
                     l_reg = reg(sig_global, step=step)
                     reg_stats = {"l_sig": l_reg.detach()}
-                else:  # visreg
-                    # VISReg expects (N, B, D); treat the whole global batch as a
-                    # single population (N=1, B=T'*V*B) so the Gaussianity target
-                    # uses the largest possible pool of points.
+                elif visreg_mode == "per_timestep":
+                    # Test each (view, timestep) independently across the B_global
+                    # utterances so positional/within-clip variance cannot satisfy
+                    # VISReg without inter-utterance diversity (LeWM / LeJEPA style).
+                    p_vis_src = p_cat[:g] if visreg_global_only else p_cat
+                    n_vis_views = num_globals if visreg_global_only else num_views
+                    p_bvtp = p_vis_src.view(n_vis_views, B, D_lat, -1).permute(1, 0, 3, 2).contiguous()
+                    p_global_bvtp = _gather_with_grad(p_bvtp, world_size, rank)
+                    b_global = p_global_bvtp.size(0)
+                    t_steps = p_global_bvtp.size(2)
+                    vis_frame_pop = p_global_bvtp.permute(1, 2, 0, 3).reshape(
+                        n_vis_views * t_steps, b_global, D_lat
+                    )
+                    l_reg_frame, visreg_stats = reg.forward_with_terms(vis_frame_pop)
+                    l_reg = l_reg_frame
+                    reg_stats = {
+                        "l_vis": l_reg_frame.detach(),
+                        "visreg/frame_loss": l_reg_frame.detach(),
+                        **visreg_stats,
+                    }
+                    if visreg_utt_w > 0.0:
+                        # Scale-free utterance-mean VISReg (center + shape only):
+                        # enforcing Var_b(mean_t p) = 1 alongside Var_b(p_t) = 1 would
+                        # push p_t to be constant over time by Cauchy-Schwarz.
+                        vis_utt_pop = p_global_bvtp.mean(dim=2).permute(1, 0, 2).contiguous()
+                        utt_center, _, utt_shape = reg.terms(vis_utt_pop)
+                        l_reg_utt = utt_center + utt_shape
+                        l_reg = l_reg + visreg_utt_w * l_reg_utt
+                        reg_stats["visreg/utt_loss"] = l_reg_utt.detach()
+                        reg_stats["l_vis"] = l_reg.detach()
+                else:  # legacy pooled visreg (N=1, B=T'*V*B_global)
+                    sig_global = _gather_with_grad(sig_flat, world_size, rank)
                     l_reg, visreg_stats = reg.forward_with_terms(sig_global.unsqueeze(0))
                     reg_stats = {"l_vis": l_reg.detach(), **visreg_stats}
 
@@ -975,7 +1508,9 @@ def main() -> None:
                 lam_adv = x_hat.new_ones(())
                 if disc_active and adaptive_adv:
                     if lam_adv_cached is None:
-                        last_w = _unwrap(model.decoder).out_conv.weight
+                        dec_mod = _unwrap(model.decoder)
+                        out_layer = getattr(dec_mod, "out_conv", getattr(dec_mod, "head"))
+                        last_w = out_layer.weight
                         # gs lifts grads off the fp16 underflow floor; it cancels in
                         # the ratio so its value is arbitrary. Kept modest (not 1e3)
                         # so gs*l_adv can't overflow fp16 to inf -> inf/inf = NaN.
@@ -996,6 +1531,7 @@ def main() -> None:
 
                 loss = (
                     recon_w * l_recon
+                    + wav_l1_w * l_wav
                     + jepa_w * l_jepa
                     + reg_w * reg_scale * l_reg
                     + adv_w * lam_adv * l_adv
@@ -1005,6 +1541,7 @@ def main() -> None:
 
                 reported_loss = (
                     recon_w * l_recon.detach()
+                    + wav_l1_w * l_wav.detach()
                     + jepa_w * l_jepa.detach()
                     + reg_w * l_reg.detach()
                     + adv_w * lam_adv.detach() * l_adv.detach()
@@ -1013,6 +1550,16 @@ def main() -> None:
 
             scaler.scale(loss).backward()
             total_loss = total_loss + reported_loss
+
+            probe_ctc_loss: torch.Tensor | None = None
+            if online_probe is not None and "orig_samples" in batch:
+                probe_ctc_loss = online_probe.backward_microbatch(
+                    z_a,
+                    batch,
+                    seg_samples=_seg_samples,
+                    samples_per_frame=samples_per_frame,
+                    grad_accum=grad_accum,
+                )
 
             # JEPA collapse detector on z — cheap, run every microbatch. z is
             # what the decoder and downstream probes consume, so monitor it
@@ -1028,15 +1575,25 @@ def main() -> None:
                 z_to_norm_ratio = z_diff_rms / z_a_rms.clamp_min(1e-6)
                 wav32 = wav_a.detach().float()
                 output32 = x_hat_all.detach().float()
+                xhat32 = x_hat.detach().float()
                 input_rms = wav32.square().mean().sqrt()
                 decoder_output_rms = output32.square().mean().sqrt()
                 decoder_tanh_saturation_frac = (
                     output32.abs() >= _TANH_SATURATION_ABS
                 ).float().mean()
+                # Live batch SI-SDR (dB) on global-0 reconstruction
+                ref_zm = wav32 - wav32.mean(dim=-1, keepdim=True)
+                est_zm = xhat32 - xhat32.mean(dim=-1, keepdim=True)
+                ref_energy = ref_zm.square().sum(dim=-1, keepdim=True).clamp_min(1.0e-8)
+                proj = ((est_zm * ref_zm).sum(dim=-1, keepdim=True) / ref_energy) * ref_zm
+                sig_energy = proj.square().sum(dim=-1).clamp_min(1.0e-8)
+                noise_energy = (est_zm - proj).square().sum(dim=-1).clamp_min(1.0e-8)
+                recon_sisdr_db = (10.0 * torch.log10(sig_energy / noise_energy)).mean()
 
             mb_step_stats = {
                 ("l_stft" if recon_type == "stft" else "l_mel"): l_recon.detach(),
                 "l_wav": l_wav.detach(),
+                "recon/sisdr_db": recon_sisdr_db,
                 "l_jepa": l_jepa.detach(),
                 "z_diff_rms": z_diff_rms.detach(),
                 "z_to_norm_ratio": z_to_norm_ratio.detach(),
@@ -1044,12 +1601,15 @@ def main() -> None:
                 "decoder_output_rms": decoder_output_rms,
                 "decoder_tanh_saturation_frac": decoder_tanh_saturation_frac,
                 "objective/recon_raw": l_recon.detach(),
-                "objective/recon_weighted": (recon_w * l_recon).detach(),
+                "objective/recon_weighted": (recon_w * l_recon + wav_l1_w * l_wav).detach(),
+                "objective/wav_l1_weighted": (wav_l1_w * l_wav).detach(),
                 "objective/jepa_raw": l_jepa.detach(),
                 "objective/jepa_weighted": (jepa_w * l_jepa).detach(),
                 "objective/reg_raw": l_reg.detach(),
                 "objective/reg_weighted": (reg_w * l_reg).detach(),
             }
+            if probe_ctc_loss is not None:
+                mb_step_stats["probe/online_ctc_loss"] = probe_ctc_loss
             if disc is not None:
                 mb_step_stats["l_adv"] = l_adv.detach()
                 mb_step_stats["l_fm"] = l_fm.detach()
@@ -1092,6 +1652,9 @@ def main() -> None:
                     else torch.maximum(previous, v.detach())
                 )
 
+        if online_probe is not None:
+            online_probe.step(distributed=is_dist)
+
         accum_sums["loss"] = (
             accum_sums.get("loss", torch.zeros((), device=device))
             + total_loss.detach()
@@ -1108,6 +1671,8 @@ def main() -> None:
         # it measures the actual post-optimizer parameter delta without imposing
         # a full decoder copy on every training step.
         scaler.unscale_(optimizer)
+        if optimizer_dec is not None:
+            scaler.unscale_(optimizer_dec)
         tracked_modules = {
             name: _unwrap(getattr(model, name))
             for name in ("frontend", "encoder", "projector", "decoder")
@@ -1117,13 +1682,27 @@ def main() -> None:
             for name, module in tracked_modules.items()
         }
         total_grad_norm = torch.stack(list(module_grad_norms.values())).square().sum().sqrt()
+        repr_grad_norm = torch.stack(
+            [module_grad_norms[n] for n in ("frontend", "encoder", "projector")]
+        ).square().sum().sqrt()
         finite_grad = parameters_have_finite_grads(model.parameters())
         if not bool(finite_grad.item()):
             nonfinite_grad_total += 1
-        clip_applied = bool(
-            grad_clip and grad_clip > 0 and total_grad_norm.item() > grad_clip
-        )
         decoder_grad_norm = module_grad_norms["decoder"]
+        if optimizer_dec is not None:
+            repr_clip_applied = bool(
+                grad_clip and grad_clip > 0 and repr_grad_norm.item() > grad_clip
+            )
+            dec_clip_applied = bool(
+                dec_grad_clip and dec_grad_clip > 0 and decoder_grad_norm.item() > dec_grad_clip
+            )
+            clip_applied = repr_clip_applied or dec_clip_applied
+        else:
+            repr_clip_applied = bool(
+                grad_clip and grad_clip > 0 and total_grad_norm.item() > grad_clip
+            )
+            dec_clip_applied = repr_clip_applied
+            clip_applied = repr_clip_applied
         accum_sums["decoder_grad_norm"] = (
             accum_sums.get("decoder_grad_norm", torch.zeros((), device=device))
             + decoder_grad_norm.detach()
@@ -1157,6 +1736,8 @@ def main() -> None:
         )
         for key, value in {
             "optim/clip_fraction": float(clip_applied),
+            "optim/repr_clip_fraction": float(repr_clip_applied),
+            "optim/decoder_clip_fraction": float(dec_clip_applied),
             "amp/skipped_update_fraction": 0.0,
         }.items():
             tensor_value = torch.tensor(value, device=device)
@@ -1176,12 +1757,35 @@ def main() -> None:
             mhc_diagnostics(tracked_modules["encoder"]) if will_log else None
         )
 
-        # Optimize generator.
-        if grad_clip and grad_clip > 0:
+        # Optimize generator (representation branch + decoder).
+        # Under FP16 with separate optimizers, keep updates atomic: if either branch
+        # has non-finite grads, only call scaler.step() on the non-finite branch(es)
+        # so GradScaler backs off without asymmetrically stepping the other branch.
+        if optimizer_dec is not None:
+            if grad_clip and grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(repr_params, grad_clip)
+            if dec_grad_clip and dec_grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(dec_params, dec_grad_clip)
+        elif grad_clip and grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         lr_used = float(optimizer.param_groups[0]["lr"])
+        dec_lr_used = (
+            float(optimizer_dec.param_groups[0]["lr"])
+            if optimizer_dec is not None
+            else lr_used
+        )
         scaler_scale_before = float(scaler.get_scale()) if scaler.is_enabled() else 1.0
-        scaler.step(optimizer)
+        if optimizer_dec is not None and scaler.is_enabled() and not bool(finite_grad.item()):
+            repr_finite = bool(parameters_have_finite_grads(repr_params).item())
+            dec_finite = bool(parameters_have_finite_grads(dec_params).item())
+            if not repr_finite:
+                scaler.step(optimizer)
+            if not dec_finite:
+                scaler.step(optimizer_dec)
+        else:
+            scaler.step(optimizer)
+            if optimizer_dec is not None:
+                scaler.step(optimizer_dec)
         scaler.update()
         scaler_scale_after = float(scaler.get_scale()) if scaler.is_enabled() else 1.0
         amp_update_skipped = scaler.is_enabled() and scaler_scale_after < scaler_scale_before
@@ -1208,7 +1812,10 @@ def main() -> None:
 
         step += 1
         interval_optimizer_steps += 1
-        scheduler.step()
+        if not amp_update_skipped:
+            scheduler.step()
+            if scheduler_dec is not None:
+                scheduler_dec.step()
 
         # Embedding similarity probe: encode the last microbatch clean and
         # augmented (global-recipe aug, eval mode, no grad), then compare
@@ -1225,7 +1832,6 @@ def main() -> None:
                 ).float()
                 z_clean = _all_gather_batch(z_clean, world_size)
                 z_aug = _all_gather_batch(z_aug, world_size)
-            model.train()
             if is_main:
                 pos_frame = (z_clean - z_aug).pow(2).mean()
                 neg_frame = (z_clean - z_aug.roll(1, dims=0)).pow(2).mean()
@@ -1233,7 +1839,7 @@ def main() -> None:
                 za_utt = z_aug.mean(dim=2)
                 pos_utt = (zc_utt - za_utt).pow(2).mean()
                 neg_utt = (zc_utt - za_utt.roll(1, dims=0)).pow(2).mean()
-                probe_row = {
+                probe_row: dict[str, Any] = {
                     "step": step,
                     "sim/pos_frame_mse": pos_frame.item(),
                     "sim/neg_frame_mse": neg_frame.item(),
@@ -1242,11 +1848,32 @@ def main() -> None:
                     "sim/neg_utt_mse": neg_utt.item(),
                     "sim/utt_contrast": (neg_utt / pos_utt.clamp_min(1e-8)).item(),
                 }
+                if online_probe is not None and online_probe.val_items:
+                    probe_row.update(
+                        online_probe.evaluate(
+                            frontend=_unwrap(model.frontend),
+                            encoder=_unwrap(model.encoder),
+                            samples_per_frame=samples_per_frame,
+                            amp_dtype=amp_dtype,
+                            use_amp=use_amp,
+                        )
+                    )
                 jsonl.log(probe_row)
                 if wb is not None:
                     wb.log(probe_row, step=step)
+            model.train()
 
         if step % log_interval == 0:
+            if is_dist and online_probe is not None:
+                has_ctc = torch.tensor(
+                    [1 if "probe/online_ctc_loss" in accum_sums else 0],
+                    device=device,
+                    dtype=torch.int64,
+                )
+                dist.all_reduce(has_ctc, op=dist.ReduceOp.MAX)
+                if int(has_ctc.item()) > 0 and "probe/online_ctc_loss" not in accum_sums:
+                    accum_sums["probe/online_ctc_loss"] = torch.zeros((), device=device)
+                    accum_counts["probe/online_ctc_loss"] = 0
             log_stats = _reduce_metric_totals(
                 accum_sums,
                 accum_counts,
@@ -1279,6 +1906,9 @@ def main() -> None:
                 p_utt = _all_gather_batch(
                     p_cat[:B].detach().float().mean(dim=2), world_size
                 )
+                p_g0_btp = _all_gather_batch(
+                    p_cat[:B].detach().float().permute(0, 2, 1).contiguous(), world_size
+                )
             model.train()
 
             if is_main:
@@ -1291,6 +1921,17 @@ def main() -> None:
                     log_stats["z_rank_utt"] = _participation_ratio(z32.mean(dim=2)).item()
                     log_stats["z_rank_res"] = _participation_ratio(z_res).item()
                     log_stats["p_rank_utt"] = _participation_ratio(p_utt).item()
+                    if p_g0_btp.size(0) >= 2 and p_g0_btp.size(1) > 0:
+                        log_stats["p_rank_per_t"] = (
+                            torch.stack(
+                                [
+                                    _participation_ratio(p_g0_btp[:, t, :])
+                                    for t in range(p_g0_btp.size(1))
+                                ]
+                            )
+                            .mean()
+                            .item()
+                        )
                     log_stats.update(
                         representation_distribution_stats(z_frames, prefix="latent/z")
                     )
@@ -1308,6 +1949,7 @@ def main() -> None:
                     * int(math.ceil(dcfg.segment_seconds * dcfg.sample_rate))
                 )
                 log_stats.update({
+                    "optim/decoder_lr": dec_lr_used,
                     "optim/clip_applied": float(clip_applied),
                     "optim/finite_grad": float(finite_grad.item()),
                     "optim/nonfinite_grad_total": nonfinite_grad_total,
@@ -1360,17 +2002,31 @@ def main() -> None:
                 data_epoch=data_epoch if dcfg.backend == "tar" else None,
                 model=model,
                 optimizer=optimizer,
+                optimizer_dec=optimizer_dec,
                 scaler=scaler if scaler.is_enabled() else None,
                 cfg=cfg,
                 disc=disc,
                 optimizer_d=optimizer_d,
                 scaler_d=scaler_d if (scaler_d is not None and scaler_d.is_enabled()) else None,
+                online_probe=online_probe,
                 diagnostic_counters={
                     "amp_skipped_updates_total": amp_skipped_updates_total,
                     "nonfinite_grad_total": nonfinite_grad_total,
                 },
             )
             shutil.copyfile(step_ckpt, ckpt_dir / "last.pt")
+            if hf_upload_executor is not None:
+                staged_upload = ckpt_dir / "last_upload.pt"
+
+                def _bg_publish(
+                    src_ckpt: pathlib.Path = step_ckpt,
+                    dst_ckpt: pathlib.Path = staged_upload,
+                    s: int = step,
+                ) -> None:
+                    shutil.copyfile(src_ckpt, dst_ckpt)
+                    _maybe_publish_hf(cfg, dst_ckpt, s)
+
+                hf_upload_executor.submit(_bg_publish)
 
         if prof is not None:
             prof.step()
@@ -1378,23 +2034,35 @@ def main() -> None:
     if prof is not None:
         prof.stop()
 
-    if is_main:
+    if hf_upload_executor is not None:
+        hf_upload_executor.shutdown(wait=True)
+
+    already_saved_final = (
+        step > 0
+        and step % cfg.train.save_interval_steps == 0
+        and not stop
+        and (ckpt_dir / "last.pt").is_file()
+    )
+    if is_main and not already_saved_final:
         save_checkpoint(
             str(ckpt_dir / "last.pt"),
             step=step,
             data_epoch=data_epoch if dcfg.backend == "tar" else None,
             model=model,
             optimizer=optimizer,
+            optimizer_dec=optimizer_dec,
             scaler=scaler if scaler.is_enabled() else None,
             cfg=cfg,
             disc=disc,
             optimizer_d=optimizer_d,
             scaler_d=scaler_d if (scaler_d is not None and scaler_d.is_enabled()) else None,
+            online_probe=online_probe,
             diagnostic_counters={
                 "amp_skipped_updates_total": amp_skipped_updates_total,
                 "nonfinite_grad_total": nonfinite_grad_total,
             },
         )
+        _maybe_publish_hf(cfg, ckpt_dir / "last.pt", step)
 
     # Barrier so non-main ranks wait for rank 0's final save before tearing the
     # process group down (destroy can race a still-writing rank 0 otherwise).

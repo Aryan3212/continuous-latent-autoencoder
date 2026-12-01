@@ -15,7 +15,7 @@ def _get_window(kind: str, win_length: int, device: torch.device, dtype: torch.d
     raise ValueError(f"Unsupported window: {kind}")
 
 
-def _stft_mag(
+def _stft_complex(
     x: torch.Tensor, n_fft: int, hop_length: int, win_length: int, *, center: bool, window: str
 ) -> torch.Tensor:
     # Precision boundary: the STFT / complex representation is computed in FP32 so
@@ -23,7 +23,7 @@ def _stft_mag(
     # Input + window are cast to float32 regardless of the surrounding autocast dtype.
     win = _get_window(window, win_length, device=x.device, dtype=torch.float32)
     x1 = x.float().squeeze(1)
-    stft = torch.stft(
+    return torch.stft(
         x1,
         n_fft=n_fft,
         hop_length=hop_length,
@@ -32,7 +32,14 @@ def _stft_mag(
         center=center,
         return_complex=True,
     )
-    return stft.abs()
+
+
+def _stft_mag(
+    x: torch.Tensor, n_fft: int, hop_length: int, win_length: int, *, center: bool, window: str
+) -> torch.Tensor:
+    return _stft_complex(
+        x, n_fft=n_fft, hop_length=hop_length, win_length=win_length, center=center, window=window
+    ).abs()
 
 
 class MultiResSTFTLoss(nn.Module):
@@ -56,17 +63,20 @@ class MultiResSTFTLoss(nn.Module):
         total_sc = torch.zeros(batch_size, device=x.device)
         total_mag = torch.zeros(batch_size, device=x.device)
         total_log = torch.zeros(batch_size, device=x.device)
-        
+        total_complex = torch.zeros(batch_size, device=x.device)
+        use_complex = self.cfg.complex_weight > 0.0
+
         for i_res, n_fft in enumerate(self.cfg.fft_sizes):
             hop = max(1, int(n_fft * self.cfg.hop_ratio))
             win = max(1, int(n_fft * self.cfg.win_ratio))
-            mag_hat = _stft_mag(
+            stft_hat = _stft_complex(
                 x_hat, n_fft=n_fft, hop_length=hop, win_length=win, center=self.cfg.center, window=self.cfg.window
             )
-            
-            mag = _stft_mag(
+            stft_ref = _stft_complex(
                 x, n_fft=n_fft, hop_length=hop, win_length=win, center=self.cfg.center, window=self.cfg.window
             )
+            mag_hat = stft_hat.abs()
+            mag = stft_ref.abs()
 
             # Reduce over Frequency (1) and Time (2) dimensions, keeping Batch (0)
             dims = (1, 2)
@@ -76,15 +86,22 @@ class MultiResSTFTLoss(nn.Module):
 
             numer = (mag_hat - mag).norm(p="fro", dim=dims)
             sc = numer / denom
-            
+
             # Log Mag
             l_mag = (mag_hat - mag).abs().mean(dim=dims)
             l_log = (torch.log(mag_hat + self.cfg.logmag_eps) - torch.log(mag + self.cfg.logmag_eps)).abs().mean(dim=dims)
-            
+
             # Accumulate
             combined = self.cfg.sc_weight * sc + self.cfg.mag_weight * l_mag + self.cfg.logmag_weight * l_log
+            if use_complex:
+                l_cplx = (
+                    (stft_hat.real - stft_ref.real).abs() + (stft_hat.imag - stft_ref.imag).abs()
+                ).mean(dim=dims)
+                combined = combined + self.cfg.complex_weight * l_cplx
+                total_complex += l_cplx
+
             per_sample_losses += combined
-            
+
             total_sc += sc
             total_mag += l_mag
             total_log += l_log
@@ -95,6 +112,7 @@ class MultiResSTFTLoss(nn.Module):
         total_sc /= n_res
         total_mag /= n_res
         total_log /= n_res
+        total_complex /= n_res
 
         if return_per_sample:
             # Return the (B,) tensor and the stats (B,) tensors
@@ -104,6 +122,8 @@ class MultiResSTFTLoss(nn.Module):
                 "stft_mag": total_mag,
                 "stft_log": total_log,
             }
+            if use_complex:
+                stats["stft_complex"] = total_complex
             return per_sample_losses, stats
         else:
             loss = per_sample_losses.mean()
@@ -113,6 +133,8 @@ class MultiResSTFTLoss(nn.Module):
                 "stft_mag": total_mag.mean().detach(),
                 "stft_log": total_log.mean().detach(),
             }
+            if use_complex:
+                stats["stft_complex"] = total_complex.mean().detach()
             return loss, stats
 
 

@@ -3,10 +3,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import pathlib
+import sys
 from typing import Any
 
 import torch
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from config import apply_overrides, load_config
 from data_loading import AudioDataset, DatasetConfig, collate_fixed
@@ -18,7 +24,7 @@ from eval.recon_metrics import (
     valid_num_samples,
 )
 from losses import MultiResSTFTLoss
-from models.decoder_generator import WaveformDecoder
+from models.decoder_generator import build_decoder
 from models.encoder import Encoder
 from models.frontend_conv import ConvFrontend
 
@@ -59,7 +65,11 @@ def main() -> None:
 
     frontend = ConvFrontend(cfg.model.frontend)
     encoder = Encoder(frontend.out_channels, cfg.model.encoder)
-    decoder = WaveformDecoder(cfg.model.encoder.d_model, cfg.model.decoder)
+    decoder = build_decoder(
+        cfg.model.encoder.d_model,
+        cfg.model.decoder,
+        samples_per_frame=math.prod(cfg.model.frontend.strides),
+    )
     model = torch.nn.ModuleDict(
         {"frontend": frontend, "encoder": encoder, "decoder": decoder}
     ).to(device)
@@ -112,6 +122,8 @@ def main() -> None:
                 valid_length = valid_num_samples(
                     meta, cfg.data.sample_rate, int(wav.size(-1))
                 )
+                if "valid_samples" in batch and meta.get("duration") is None:
+                    valid_length = min(valid_length, int(batch["valid_samples"][batch_index]))
                 reference = wav[batch_index, 0, :valid_length].float()
                 estimate = reconstructed[batch_index, 0, :valid_length].float()
                 item_metrics = metrics.evaluate(reference, estimate)

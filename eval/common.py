@@ -202,11 +202,16 @@ def iter_frame_features(
         n_frames = feats.size(-1)
         samples_per_frame = total_samples / n_frames
         lens: List[int] = []
-        for m in batch["meta"]:
+        for b, m in enumerate(batch["meta"]):
             dur = m.get("duration")
             t_valid = n_frames
             if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
                 t_valid = min(n_frames, max(1, math.ceil(float(dur) * sample_rate / samples_per_frame)))
+            elif "valid_samples" in batch:
+                t_valid = min(
+                    n_frames,
+                    max(1, math.ceil(float(batch["valid_samples"][b]) / samples_per_frame)),
+                )
             lens.append(t_valid)
         n_samples += feats.size(0)
         if log_name and (i + 1) % 50 == 0:
@@ -263,8 +268,13 @@ def iter_embeddings_masked(
         for b, m in enumerate(batch["meta"]):
             dur = m.get("duration")
             t_valid = n_frames
-            if dur is not None:
+            if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
                 t_valid = min(n_frames, max(1, math.ceil(float(dur) * sample_rate / samples_per_frame)))
+            elif "valid_samples" in batch:
+                t_valid = min(
+                    n_frames,
+                    max(1, math.ceil(float(batch["valid_samples"][b]) / samples_per_frame)),
+                )
             zb = z[b, :, :t_valid]
             embs.append(torch.cat([zb.mean(dim=-1), zb.std(dim=-1, unbiased=False)], dim=0))
         e = torch.stack(embs, dim=0)  # (B,2d)

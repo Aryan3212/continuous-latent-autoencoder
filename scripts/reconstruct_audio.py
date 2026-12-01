@@ -20,13 +20,18 @@ from __future__ import annotations
 import argparse
 import math
 import pathlib
+import sys
 from typing import Tuple
 
 import torch
 import torch.nn.functional as F
 
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from losses import MultiResSTFTLoss
-from models.decoder_generator import WaveformDecoder
+from models.decoder_generator import build_decoder
 from models.encoder import Encoder
 from models.frontend_conv import ConvFrontend
 from config import load_config
@@ -82,7 +87,11 @@ def load_model(cfg, ckpt_path: str, device: torch.device) -> torch.nn.ModuleDict
     """
     frontend = ConvFrontend(cfg.model.frontend)
     encoder = Encoder(frontend.out_channels, cfg.model.encoder)
-    decoder = WaveformDecoder(cfg.model.encoder.d_model, cfg.model.decoder)
+    decoder = build_decoder(
+        cfg.model.encoder.d_model,
+        cfg.model.decoder,
+        samples_per_frame=math.prod(cfg.model.frontend.strides),
+    )
     model = torch.nn.ModuleDict(
         {"frontend": frontend, "encoder": encoder, "decoder": decoder}
     ).to(device)

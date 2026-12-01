@@ -2,6 +2,79 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-01 — Adversarial v2 hardening: FP32 direct-complex Vocos head, P=64 global-only VISReg, repeat-tiling, and detached online CTC probe
+
+- **Decoder & VISReg mathematical hardening:**
+  - Moved `TransformerVocosDecoder.norm_out` and `head` inside the `FP32` (`autocast(enabled=False)`) boundary (`models/decoder_generator.py`) to prevent `CopyBackward0` FP16 `GradScaler` overflows on T4 GPUs, added `istft_head="complex"` (`2 * n_bins` direct `(real, imag)` complex STFT head with `0.01` init and smooth spike cap, eliminating polar origin $1/r$ singularities and antipodal phase traps) alongside hardened `"polar"`, and inferred `samples_per_frame` dynamically when `target_len=None`.
+  - Un-bottlenecked `model.projector.output_dim` from `16` to `64` in `configs/colab_10k_v2.yaml`, added `loss.visreg.global_views_only=true` (`train.py`) so `[MASK]`-corrupted local views are excluded from `per_timestep` VISReg, normalized finite-batch `VISReg` quantile targets to unit RMS (`models/visreg.py`), shortened `frontend_frame_local_mask` to single-phoneme `40–100 ms` (`2–5` frame, `25%`) spans, and raised `wav_l1_weight=2.0` and `stft.complex_weight=1.0`.
+  - Added `data.repeat_short_clips=true` (`data_loading.py`) to repeat-tile `< 3.0s` clips during training while preserving raw `orig_samples` and `valid_samples`, eliminating trailing zero-padding silence pileups at late timesteps in `per_timestep` VISReg.
+- **In-loop detached online Bengali CTC probe & runtime polish:**
+  - Added `_OnlineCTCProbe` (`train.py`, `schema.py`, `train.online_probe`): builds a character vocabulary from `train_manifest`, trains a detached `LayerNorm -> Linear` CTC head on `z_a.detach()` using uncropped microbatch items (`orig_samples <= segment_samples`, zero gradients into encoder), and logs live `probe/online_ctc_loss`, `probe/val_cer`, and `probe/val_nonempty_frac` on held-out `val_manifest` clips every `500` steps, plus `p_rank_per_t` and `optim/decoder_lr`.
+  - Offloaded periodic HF checkpoint pushes to a single-worker background `ThreadPoolExecutor` (`train.py`) passing `step` and `cfg_dict` directly into `publish_checkpoint` (`scripts/housekeeping.py`) so `last.pt` is never reloaded via `torch.load` into CPU RAM, and subtracted `amp_skipped_updates_total` when reconstructing LR schedulers on resume.
+- **Data prep, evaluation & Colab Pro improvements:**
+  - Accelerated `BengaliAISpeechAdapter.iter_records` (`scripts/housekeeping.py`) from `df.iterrows()` to `os.scandir` (~963k clips in seconds, skipping tiny `< 1 KB` stubs) and added `KAGGLE_API_TOKEN` (`KGAT_...`) bearer-token support alongside `KAGGLE_USERNAME`/`KAGGLE_KEY`.
+  - Added `_REPO_ROOT` `sys.path` bootstrap guards to `eval/eval_recon.py` and `scripts/reconstruct_audio.py`, propagated `valid_samples` fallbacks in `eval/common.py` (`iter_frame_features`, `iter_embeddings_masked`), and fixed dynamic `50.0 Hz` `ModelSpec` resolution + `> 2 * segment_seconds` RoPE chunking in `eval/repr_bench.py`.
+  - Updated `colab_train_v2.ipynb` for branch-aware cloning/pulling (`v2-50hz-vocos-visreg`) and T4 High-RAM 16 GB FP16 (`bs=32, accum=2` with optional `BATCH_SIZE_OVERRIDE` fallback, plus `A100`/`L4` at `bs=64, accum=1, bf16`, `KAGGLE_API_TOKEN` secret support, automatic `SUBSET_CLIPS=250_000` cap when free disk `< 56 GB`, and `python -m eval.eval_recon` in Cell 7), cast `_global_local_jepa_loss` inputs to FP32 (`train.py`) to prevent FP16 MSE overflow on T4, and expanded `tests/test_v2_components.py`.
+
+## 2026-12-01 — v2 50 Hz Hybrid Transformer + Vocos iSTFT architecture, VISReg/SSL fixes, Colab 10k setup, and Tier 1 cleanup
+
+- **Model & architecture fixes (backward-compatible defaults preserved for v1 checkpoints):**
+  - Added `exact_padding` to `ConvFrontend` (`models/frontend_conv.py`) so 50 Hz strided convolutions (`strides=[5,4,4,2,2]`, product `320`) produce exact `ceil(L / 320)` frames (`150` frames for 3.0s) with zero grid drift.
+  - Added `conv_norm` (`layernorm` / `groupnorm` / legacy `batchnorm`) to Conformer `ConvModule` (`models/conformer.py`) to eliminate masked-train vs. clean-eval BatchNorm running-stat shift.
+  - Added optional learnable `mask_token` and `return_all_layers` to `Encoder` (`models/encoder.py`).
+  - Added `TransformerVocosDecoder` and `build_decoder()` (`models/decoder_generator.py`): 4 Pre-LN RoPE Transformer blocks at latent rate + linear interpolation to STFT grid + Vocos ConvNeXt blocks + FP32 polar complex `torch.istft`, eliminating unbounded multiplicative FiLM gradient explosions while providing native phase synthesis without a GAN.
+  - Enforced FP32 precision inside `VISReg` (`models/visreg.py`) and `SIGReg` (`models/sigreg.py`).
+- **Objective, optimization & checkpointing fixes:**
+  - Added `visreg.mode="per_timestep"` (`(V*T', B_global, P)` across independent utterances) and scale-free `visreg.utt_weight` (`center + shape` only, set to `0.0` in v2 config to avoid Cauchy–Schwarz temporal smoothing) in `train.py` to prevent the time-axis positional shortcut that collapsed utterance rank in v1.
+  - Added multi-resolution complex STFT L1 (`loss.stft.complex_weight`), waveform L1 (`loss.wav_l1_weight`), FP32 waveform view augmentation outside autocast, and live batch `recon/sisdr_db` logging.
+  - Added `optim.separate_decoder_optim` so `decoder` uses an independent AdamW optimizer (with zero weight decay on `decoder.head`), schedule, atomic FP16 `GradScaler` backoff, and gradient clip (`decoder_grad_clip`), plus per-branch clip-fraction logging (`optim/repr_clip_fraction`, `optim/decoder_clip_fraction`).
+  - Added `run.hf_auto_publish` / `run.hf_repo_id` (single-commit `upload_folder` in `scripts/housekeeping.py`), `.extract.done` completion guard + train-only member extraction in `BengaliAISpeechAdapter`, and `resume="allow"` in `wandb.init`.
+- **Eval, data & Colab 10k workflow:**
+  - Updated `eval/eval_recon.py` and `scripts/reconstruct_audio.py` to use `build_decoder()`, and propagated unpadded `valid_samples` from `AudioDataset` so `eval_recon.py` never scores trailing silence when `duration` is missing.
+  - Fixed `eval/repr_bench.py` to trim trailing zero-padding frames before pooling, dynamically derive `frame_rate_hz`, and skip 3s chunking on LayerNorm/no-SE v2 encoders.
+  - Optimized `AudioDataset` (`data_loading.py`) to deduplicate manifest root strings (saving `spawn` worker RAM on Colab), decode via `soundfile` with `torchaudio.load` fallback, and retry corrupt MP3s during training.
+  - Added `configs/colab_10k_v2.yaml` (`P=16`, `B >= 2P`, un-gained global views, `save_interval_steps=1000`), `colab_train_v2.ipynb` (explicit `wandb.login`, Kaggle `bengaliai-speech` with `SUBSET_CLIPS` option, HF auto-resume/publish), and unit tests in `tests/test_v2_components.py`.
+- **Tier 1 repo cleanup:** Removed duplicate `hf-space-clae-demo/`, loose `common-voice-bn-test.tsv`, superseded root draft reports (`RESEARCH_REPORT.md`, `SUPERVISOR_RESEARCH_REPORT*.md/.pdf`), obsolete early configs (`exp0.yaml`, `exp_3m*.yaml`, `kaggle_3m_gan.yaml`, `local_*.yaml`), and `.DS_Store` files.
+
+## 2026-09-05 — Manuscript editorial consolidation
+
+- Consolidated the four main evaluation tables into two protocol-specific,
+  two-panel comparisons, including available ESTOI and Mimi metrics; moved the
+  earlier incomplete ablation table to complementary results and merged the
+  additional full-data tables. Standardized classification/EER tables to percent.
+- Shortened the abstract, revised research-facing prose, and moved machine
+  identifiers to replication notes outside the manuscript. Retained training
+  budgets and the unresolved experimental limitations.
+- Redrew the VISReg mechanism in the architecture figure's visual style and
+  restyled the retained appendix training curves without changing plotted data.
+- Corrected confidentiality-header placement to use explicit point dimensions,
+  independent of the current LaTeX picture unit length.
+
+## 2026-09-05
+
+**Prepared the CLAE manuscript for TACL review**
+
+- Adopted the official anonymous TACL style, corrected five numerical cells and
+  the padding/class-weight descriptions, and separated compliant appendices.
+- Kept the author's revised prose and removed historical material; moved the
+  reduced reconstruction-only comparison and full-data baseline context into
+  the main argument. Added ethics, release intent, and explicit evidence limits.
+- Recovered demographic labels from saved predictions and added a verified
+  majority-label reference with source provenance; revised age claims accordingly.
+- Rebuilt and visually checked the PDF. No training or model evaluation was run.
+
+## 2026-08-17
+
+**Added an audited TACL experiment report**
+
+- Added `TACL_EXPERIMENT_REPORT.md`, which consolidates the allowed
+  `clae-full-evaluations3` artifacts into paper/thesis-ready tables, findings,
+  and explicit evidence gaps; the accidentally uploaded
+  `clae-full-evaluations2` is intentionally excluded.
+- Recorded incomplete condition coverage, one-seed temporal probes, absent
+  paired-bootstrap outputs, and unsupported subjective-quality claims so they
+  are not overstated in future writing.
+
 ## 2026-08-13
 
 **Unified the six-run 25k training and evaluation workflow**
@@ -1067,3 +1140,34 @@ flow, removed features, and diagnostics placement.
 -   **Created HISTORICAL_CHANGES.md**: Compiled the audit findings into a structured historical reference document.
 -   **Git History Rewrite**: Systematically updated all commit messages and descriptions in the repository's history to reflect the refined technical understanding, outcomes, and hypotheses.
 -   **Improved Repository Observability**: Standardized commit nomenclature (feat/fix/perf/refactor) and provided detailed context in the commit bodies to improve future maintainability.
+
+## 2026-08-28
+
+- Added a read-only, resumable W&B scalar-history exporter for the ten
+  manuscript runs. It writes exact per-metric CSV provenance and unsmoothed
+  vector PDF curves under the local ACL-template checkout without modifying
+  W&B runs or the CUDA training environment.
+
+## 2026-08-29
+
+- Integrated the reduced fixed-subset FP32 evaluation into the TACL appendix
+  without mixing it with the primary 210k full-data protocol. Added all seven
+  CLAE conditions, external representation baselines, exact sample budgets,
+  one-seed limitations, and explicit ASR absence.
+- Added an unsmoothed four-panel appendix figure from the six matched 25k W&B
+  histories. Corrected Mimi to a separately pretrained common-evaluation
+  reference, corrected Common Voice/OpenSLR evaluations to in-domain, recorded
+  deliberate stopping at 210k, and withheld SI-SDR values pending alignment
+  audit.
+
+## 2026-09-05 — Manuscript editorial cleanup
+
+- Removed run IDs, commit hashes, W&B tracking narrative, local paths, artifact
+  inventories, launcher details, and historical supervisor-report results from
+  the ACL manuscript.
+- Tightened scientific prose and condition labels while preserving reported
+  scores, training settings, distinct evaluation protocols, and limitations.
+
+## 2026-09-05
+
+Redesigned journal Figure 1 as editable vector TikZ artwork with aligned waveform views, frontend and encoder stage glyphs, highlighted mHC layers, continuous latent tiles, separate projector losses, reconstruction, and frozen-feature evaluation. Updated the caption and regenerated the figure PDF, PNG, and manuscript PDF. Verified native LaTeX compilation and manually inspected the figure at manuscript width on page 3; no training or Python scripts were run.

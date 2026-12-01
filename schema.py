@@ -24,6 +24,9 @@ class RunCfg(_Base):
     amp_dtype: Literal["fp16", "bf16"] = "fp16"
     gpu_mem_fraction: float = Field(0.92, gt=0.0, le=1.0)
     wandb: WandbCfg = Field(default_factory=WandbCfg)
+    hf_repo_id: str | None = None
+    hf_private: bool = True
+    hf_auto_publish: bool = False
 
 
 class DataCfg(_Base):
@@ -41,6 +44,7 @@ class DataCfg(_Base):
     persistent_workers: bool = False
     prefetch_factor: int = 2
     shuffle_buffer_mb: int = Field(512, ge=1)
+    repeat_short_clips: bool = False
 
     @model_validator(mode="after")
     def validate_backend(self) -> "DataCfg":
@@ -86,6 +90,7 @@ class AugCfg(_Base):
     waveform_aug_global: WaveAugCfg = Field(default_factory=WaveAugCfg)
     waveform_aug_local: WaveAugCfg | None = None
     waveform_aug_local_mask: SpanMaskCfg = Field(default_factory=SpanMaskCfg)
+    frontend_frame_global_mask: SpanMaskCfg = Field(default_factory=SpanMaskCfg)
     frontend_frame_local_mask: SpanMaskCfg = Field(default_factory=SpanMaskCfg)
     frontend_frame_noise: NoiseCfg = Field(default_factory=NoiseCfg)
     decoder_input_mask: SpanMaskCfg = Field(default_factory=SpanMaskCfg)
@@ -97,6 +102,7 @@ class FrontendCfg(_Base):
     kernels: list[PositiveInt]
     strides: list[PositiveInt]
     groups: int = Field(1, ge=1)
+    exact_padding: bool = False
 
     @model_validator(mode="after")
     def validate_stack(self) -> "FrontendCfg":
@@ -133,7 +139,9 @@ class EncoderCfg(_Base):
     feedforward_dim: int = Field(768, ge=1)
     dropout: float = 0.1
     cnn_module_kernel: PositiveInt = 31
+    conv_norm: Literal["batchnorm", "layernorm", "groupnorm"] = "batchnorm"
     use_se: bool = True
+    use_mask_token: bool = False
     xscaling: bool = False
     mhc: MHCCfg = Field(default_factory=MHCCfg)
 
@@ -147,17 +155,41 @@ class EncoderCfg(_Base):
 
 
 class DecoderCfg(_Base):
+    decoder_type: Literal["conv_film", "transformer_istft"] = "conv_film"
+    # Legacy conv_film parameters
     channels: int = 256
     up_strides: list[PositiveInt] = Field(default_factory=lambda: [4, 4, 4, 4, 5])
     up_kernels: list[PositiveInt] = Field(default_factory=lambda: [8, 8, 8, 8, 10])
     res_blocks_per_up: int = 2
     res_dilations: list[int] = Field(default_factory=lambda: [1, 3, 9])
     film_hidden: int = 128
+    # Hybrid Transformer + Vocos iSTFT parameters
+    d_model: int = Field(384, ge=1)
+    n_layers: int = Field(4, ge=1)
+    num_heads: int = Field(6, ge=1)
+    feedforward_dim: int = Field(1536, ge=1)
+    convnext_layers: int = Field(2, ge=0)
+    convnext_kernel: PositiveInt = 7
+    dropout: float = Field(0.0, ge=0.0, le=1.0)
+    istft_n_fft: PositiveInt = 640
+    istft_hop_length: PositiveInt = 160
+    istft_win_length: PositiveInt = 640
+    istft_head: Literal["complex", "polar"] = "complex"
 
     @model_validator(mode="after")
     def validate_stack(self) -> "DecoderCfg":
-        if not self.up_strides or len(self.up_strides) != len(self.up_kernels):
-            raise ValueError("up_strides and up_kernels must have the same non-zero length")
+        if self.decoder_type == "conv_film":
+            if not self.up_strides or len(self.up_strides) != len(self.up_kernels):
+                raise ValueError("up_strides and up_kernels must have the same non-zero length")
+        else:
+            if self.d_model % (2 * self.num_heads):
+                raise ValueError("decoder d_model must be divisible by 2 * num_heads")
+            if self.convnext_kernel % 2 == 0:
+                raise ValueError("decoder convnext_kernel must be odd")
+            if self.istft_win_length > self.istft_n_fft:
+                raise ValueError("istft_win_length must be <= istft_n_fft")
+            if self.istft_hop_length > self.istft_win_length // 2:
+                raise ValueError("istft_hop_length must be <= istft_win_length // 2 for NOLA/COLA")
         return self
 
 
@@ -184,6 +216,7 @@ class STFTCfg(_Base):
     sc_weight: float = 0.1
     mag_weight: float = 1.0
     logmag_weight: float = 1.0
+    complex_weight: float = Field(0.0, ge=0.0)
 
 
 class MelCfg(_Base):
@@ -204,6 +237,7 @@ class JEPACfg(_Base):
     weight: float = 1.0
     num_globals: int = Field(2, ge=1)
     num_locals: int = Field(4, ge=1)
+    stop_grad_target: bool = False
 
 
 class SIGRegCfg(_Base):
@@ -222,6 +256,17 @@ class SIGRegCfg(_Base):
 class VISRegCfg(_Base):
     weight: float = 0.05
     num_projections: int = Field(256, ge=1)
+    mode: Literal["pooled", "per_timestep"] = "pooled"
+    utt_weight: float = Field(0.0, ge=0.0)
+    global_views_only: bool = False
+
+
+class OnlineProbeCfg(_Base):
+    enabled: bool = False
+    lr: float = Field(1.0e-3, gt=0.0)
+    weight_decay: float = Field(1.0e-5, ge=0.0)
+    val_samples: int = Field(128, ge=1)
+    max_vocab_rows: int = Field(50000, ge=100)
 
 
 class AdvCfg(_Base):
@@ -243,6 +288,7 @@ class LossCfg(_Base):
     recon_type: Literal["stft", "mel"] = "stft"
     recon_views: Literal["global", "local", "all"] = "global"
     recon_weight: float = 0.005
+    wav_l1_weight: float = Field(0.0, ge=0.0)
     recon_log_start_step: int = 1000
     reg_type: Literal["sigreg", "visreg"] = "sigreg"
     stft: STFTCfg = Field(default_factory=STFTCfg)
@@ -266,6 +312,10 @@ class OptimCfg(_Base):
     weight_decay: float = 1.0e-2
     scheduler: SchedulerCfg = Field(default_factory=SchedulerCfg)
     grad_clip: float = 1.0
+    separate_decoder_optim: bool = False
+    decoder_lr: float | None = Field(default=None, gt=0.0)
+    decoder_weight_decay: float = Field(1.0e-4, ge=0.0)
+    decoder_grad_clip: float | None = Field(default=None, gt=0.0)
 
 
 class TrainCfg(_Base):
@@ -277,6 +327,7 @@ class TrainCfg(_Base):
     save_interval_steps: int = Field(10000, ge=1)
     probe_interval_steps: int = Field(1000, ge=1)
     val_batches: int | None = None
+    online_probe: OnlineProbeCfg = Field(default_factory=OnlineProbeCfg)
 
 
 class ClassificationProbeCfg(_Base):
@@ -333,6 +384,9 @@ class Config(_Base):
 
     @model_validator(mode="after")
     def validate_frame_rate(self) -> "Config":
-        if math.prod(self.model.frontend.strides) != math.prod(self.model.decoder.up_strides):
+        if (
+            self.model.decoder.decoder_type == "conv_film"
+            and math.prod(self.model.frontend.strides) != math.prod(self.model.decoder.up_strides)
+        ):
             raise ValueError("frontend and decoder stride products must match")
         return self
