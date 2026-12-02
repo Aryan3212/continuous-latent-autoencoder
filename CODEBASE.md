@@ -151,8 +151,8 @@ loads YAML and dotted overrides. Closed choices use `Literal` fields.
 Full configs: `large_2kh.yaml`, `large_2kh_packed.yaml`,
 `large_2kh_packed_25k.yaml`, and `colab_10k_v2.yaml` (50 Hz LayerNorm Conformer
 + `TransformerVocosDecoder` + per-timestep/utterance FP32 VISReg + separate
-decoder optimizer for 10k-step Google Colab runs on `bengaliai-speech`; paired
-with `colab_train_v2.ipynb`).
+decoder optimizer for 10k-step Colab/Kaggle runs on `bengaliai-speech`; paired
+with `colab_train_v2.ipynb` and `kaggle_train_v2.ipynb`).
 `large_2kh_packed.yaml` inherits from `large_2kh.yaml` with only
 packed-data loader overrides.
 `large_2kh_packed_25k.yaml` is the packed base configuration with only the

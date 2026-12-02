@@ -2,6 +2,10 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-02 — Added standalone Kaggle v2 training notebook (`kaggle_train_v2.ipynb`)
+
+- Copied `colab_train_v2.ipynb` into `kaggle_train_v2.ipynb` adapted directly for Kaggle Notebooks: `/kaggle/working` repo checkout, `kaggle_secrets.UserSecretsClient`, zero-download manifest building from mounted `/kaggle/input/bengaliai-speech`, temporary run storage under `/kaggle/tmp/runs` (avoiding the 20 GB `/kaggle/working` cap while keeping HF Hub auto-publish/resume), and `torch.distributed.run` DDP support for `GPU T4 x2` (`bs=32/gpu, accum=1, B_global=64`).
+
 ## 2026-12-02 — v2.1 live-telemetry fixes: Vocos polar iSTFT head, clean+masked `global_local` reconstruction, and 100 ms temporal-difference VISReg
 
 - **Phase-safe loudness & decoder stability (`models/decoder_generator.py`, `configs/colab_10k_v2.yaml`):**
