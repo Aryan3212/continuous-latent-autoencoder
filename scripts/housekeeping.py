@@ -1079,7 +1079,7 @@ def build_manifests_only(
             r["dataset"] = adapter.name
             p = r.get("audio_filepath")
             if p:
-                r["audio_filepath"] = str(Path(p).resolve())
+                r["audio_filepath"] = os.path.abspath(p)
         print(f"[manifest]   {adapter.name}: {len(recs)} records")
         if not recs:
             listing = (

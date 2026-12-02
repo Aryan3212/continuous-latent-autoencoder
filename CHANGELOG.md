@@ -4,7 +4,7 @@ Date format: `YYYY-MM-DD`
 
 ## 2026-12-02 — Added standalone Kaggle v2 training notebook (`kaggle_train_v2.ipynb`)
 
-- Copied `colab_train_v2.ipynb` into `kaggle_train_v2.ipynb` adapted directly for Kaggle Notebooks: `/kaggle/working` repo checkout, `kaggle_secrets.UserSecretsClient`, zero-download manifest building from mounted `/kaggle/input/bengaliai-speech`, temporary run storage under `/kaggle/tmp/runs` (avoiding the 20 GB `/kaggle/working` cap while keeping HF Hub auto-publish/resume), and `torch.distributed.run` DDP support for `GPU T4 x2` (`bs=32/gpu, accum=1, B_global=64`).
+- Copied `colab_train_v2.ipynb` into `kaggle_train_v2.ipynb` adapted directly for Kaggle Notebooks: `/kaggle/working` repo checkout, `kaggle_secrets.UserSecretsClient`, fast ~5-second `train.csv`-only manifest building (zero FUSE `stat()`/`scandir` over 963k MP3s on `/kaggle/input/bengaliai-speech`), temporary run storage under `/kaggle/tmp/runs` (avoiding the 20 GB `/kaggle/working` cap while keeping HF Hub auto-publish/resume), and `torch.distributed.run` DDP support for `GPU T4 x2` (`bs=32/gpu, accum=1, B_global=64`). Also replaced per-row `Path.resolve()` with `os.path.abspath()` in `scripts/housekeeping.py` `build_manifests_only` to eliminate millions of redundant `lstat()` syscalls.
 
 ## 2026-12-02 — v2.1 live-telemetry fixes: Vocos polar iSTFT head, clean+masked `global_local` reconstruction, and 100 ms temporal-difference VISReg
 
