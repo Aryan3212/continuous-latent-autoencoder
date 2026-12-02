@@ -255,7 +255,7 @@ class TransformerVocosDecoder(nn.Module):
                 spec = torch.complex(re * scale, im * scale)
             else:
                 log_mag, phase = spec_params32.chunk(2, dim=1)
-                mag = torch.exp(log_mag.clamp(-12.0, 5.5))
+                mag = torch.exp(log_mag.clamp(-12.0, 4.0))
                 spec = torch.complex(mag * torch.cos(phase), mag * torch.sin(phase))
             win = self.window.to(device=spec.device, dtype=torch.float32)
             wav = torch.istft(

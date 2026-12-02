@@ -164,7 +164,7 @@ optim:
   betas: [0.9, 0.999]
   eps: 1.0e-8
   weight_decay: 1.0e-4            # Light encoder weight decay preserves high-rank phonetic latents
-  grad_clip: 1.0
+  grad_clip: 5.0                  # Above normal v2.1 recon_weight=1.0 grad norm so projector isn't rescaled
   separate_decoder_optim: true
   decoder_lr: 5.0e-4
   decoder_weight_decay: 1.0e-4
