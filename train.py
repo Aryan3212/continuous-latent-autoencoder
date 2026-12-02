@@ -530,7 +530,14 @@ def save_checkpoint(
     tmp.rename(p)
 
 
-def _maybe_publish_hf(cfg: Config, ckpt_path: pathlib.Path, step: int) -> None:
+def _maybe_publish_hf(
+    cfg: Config,
+    ckpt_path: pathlib.Path,
+    step: int,
+    *,
+    config_name: str | None = None,
+    run_id: str | None = None,
+) -> None:
     """Best-effort checkpoint push to Hugging Face Hub when enabled."""
     if not cfg.run.hf_auto_publish:
         return
@@ -551,20 +558,32 @@ def _maybe_publish_hf(cfg: Config, ckpt_path: pathlib.Path, step: int) -> None:
         from scripts.housekeeping import publish_checkpoint
 
         cfg_dict = cfg.model_dump()
+        resolved_run_id = run_id or cfg.run.run_id
+        tag = "/".join(
+            p
+            for p in (
+                pathlib.Path(config_name).stem if config_name else "",
+                resolved_run_id or "",
+            )
+            if p
+        )
+        commit_msg = f"auto-publish {tag} step={step}" if tag else f"auto-publish step={step}"
         try:
             publish_checkpoint(
                 ckpt_path=ckpt_path,
                 repo_id=repo_id,
-                commit_message=f"auto-publish step={step}",
+                commit_message=commit_msg,
                 private=cfg.run.hf_private,
                 step=step,
                 cfg_dict=cfg_dict,
+                config_name=config_name,
+                run_id=resolved_run_id,
             )
         except TypeError:
             publish_checkpoint(
                 ckpt_path=ckpt_path,
                 repo_id=repo_id,
-                commit_message=f"auto-publish step={step}",
+                commit_message=commit_msg,
                 private=cfg.run.hf_private,
             )
     except Exception as exc:
@@ -2024,7 +2043,13 @@ def main() -> None:
                     s: int = step,
                 ) -> None:
                     shutil.copyfile(src_ckpt, dst_ckpt)
-                    _maybe_publish_hf(cfg, dst_ckpt, s)
+                    _maybe_publish_hf(
+                        cfg,
+                        dst_ckpt,
+                        s,
+                        config_name=args.config,
+                        run_id=run_id,
+                    )
 
                 hf_upload_executor.submit(_bg_publish)
 
@@ -2062,7 +2087,13 @@ def main() -> None:
                 "nonfinite_grad_total": nonfinite_grad_total,
             },
         )
-        _maybe_publish_hf(cfg, ckpt_dir / "last.pt", step)
+        _maybe_publish_hf(
+            cfg,
+            ckpt_dir / "last.pt",
+            step,
+            config_name=args.config,
+            run_id=run_id,
+        )
 
     # Barrier so non-main ranks wait for rank 0's final save before tearing the
     # process group down (destroy can race a still-writing rank 0 otherwise).

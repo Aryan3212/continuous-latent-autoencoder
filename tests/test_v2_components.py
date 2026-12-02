@@ -163,3 +163,34 @@ def test_online_ctc_probe_detaches_encoder_gradients() -> None:
 
     assert _ctc_greedy_decode([0, 2, 2, 0, 3, 0, 1, 4, 4], id2ch) == "কখ আ"
     assert _char_edit_distance("কখ আ", "ক আ") == 1
+
+
+def test_hf_checkpoint_naming_is_non_overwriting_and_sortable() -> None:
+    from scripts.housekeeping import (
+        _checkpoint_sort_key,
+        format_checkpoint_upload_name,
+    )
+
+    p1, f1 = format_checkpoint_upload_name(
+        "configs/colab_10k_v2.yaml",
+        "v2-50hz-vocos-visreg-10k",
+        1000,
+        timestamp="20261202_034000",
+    )
+    p2, f2 = format_checkpoint_upload_name(
+        "configs/colab_10k_v2.yaml",
+        "v2-50hz-vocos-visreg-10k",
+        2000,
+        timestamp="20261202_040000",
+    )
+    p3, f3 = format_checkpoint_upload_name(
+        "configs/colab_10k_v2.yaml",
+        "v2-50hz-vocos-visreg-10k",
+        2000,
+        timestamp="20261202_050000",
+    )
+    assert p1 == "colab_10k_v2/v2-50hz-vocos-visreg-10k"
+    assert f1 == "colab_10k_v2-v2-50hz-vocos-visreg-10k-step-001000-20261202_034000.pt"
+    assert f1 != f2 != f3
+    candidates = [f"{p1}/{f1}", f"{p2}/{f2}", f"{p3}/{f3}", f"{p1}/last.pt"]
+    assert max(candidates, key=_checkpoint_sort_key) == f"{p3}/{f3}"

@@ -89,9 +89,12 @@ temporal smoothing).
 detached in-loop linear CTC probe (`z_a.detach()`) trained on uncropped batch
 items (`orig_samples <= segment_samples`) and logs `probe/online_ctc_loss`,
 `probe/val_cer`, and `probe/val_nonempty_frac` without sending gradients into
-the encoder. `run.hf_auto_publish: true` uploads `last.pt` to Hugging Face Hub
-in one atomic commit via a non-blocking background worker without reloading the
-checkpoint into RAM. Adversarial terms exist only when `loss.adv.enabled`;
+the encoder. `run.hf_auto_publish: true` uploads non-overwriting step- and UTC-timestamp-tagged
+checkpoints to `<config_stem>/<run_id>/<config_stem>-<run_id>-step-<N>-<UTC>.pt`
+(alongside `config.yaml` and `README.md`) on Hugging Face Hub in one atomic commit
+via a non-blocking background worker without reloading the checkpoint into RAM;
+`scripts/housekeeping.py fetch-checkpoint --config-name ... --run-id ...` resumes
+from the highest-step checkpoint under that prefix. Adversarial terms exist only when `loss.adv.enabled`;
 adaptive weighting can derive `λ` from reconstruction/adversarial gradients at
 the decoder output. Under DDP, regularizer inputs and metrics are global while
 reported loss remains world-size invariant.

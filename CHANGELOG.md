@@ -2,6 +2,14 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-02 — Non-overwriting HF checkpoint uploads & Colab notebook streaming/resume fixes
+
+- **Non-overwriting Hugging Face checkpoint naming (`scripts/housekeeping.py`, `train.py`):**
+  - Updated `publish_checkpoint()` and `_maybe_publish_hf()` to upload checkpoints to `<config_stem>/<run_id>/<config_stem>-<run_id>-step-<06d>-<YYYYMMDD_HHMMSS>.pt` (alongside `config.yaml` and `README.md` in that subdirectory), preventing newer steps or separate config experiments from overwriting previous checkpoints on HF Hub.
+  - Added `--config-name`, `--run-id`, and `--prefix` latest-step resolution to `fetch_checkpoint()` / `fetch-checkpoint` so Colab auto-resume downloads the highest-step (then latest-timestamp) checkpoint for the active `(config, run_id)` while preserving explicit `--filename` and legacy `last.pt` fallback.
+- **Colab notebook fixes (`colab_train_v2.ipynb`):**
+  - Parameterized `CONFIG_PATH` in Cell 5 and wired it into Cells 5–7; replaced multiline `!` shell escapes in Cells 5 and 7 with `subprocess.Popen` (fixing literal `{RESUME_PATH}` / `{val_clean}` expansion on Colab) and enabled live unbuffered stdout/stderr streaming in Cell 6.
+
 ## 2026-12-01 — Adversarial v2 hardening: FP32 direct-complex Vocos head, P=64 global-only VISReg, repeat-tiling, and detached online CTC probe
 
 - **Decoder & VISReg mathematical hardening:**

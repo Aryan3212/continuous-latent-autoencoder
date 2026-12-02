@@ -9,6 +9,7 @@ import itertools
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tarfile
@@ -1309,37 +1310,155 @@ def _run_make_manifests(args: argparse.Namespace) -> None:
     )
 
 
+# --- HF checkpoint naming helpers ------------------------------------------ #
+
+
+_STEP_TS_RE = re.compile(
+    r"(?:^|[-_])step[-_](\d+)(?:[-_](\d{8}_\d{6}))?\.pt$"
+)
+
+
+def _sanitize_hf_segment(value: str) -> str:
+    """Normalize a config/run identifier into a safe HF Hub path segment."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip().strip("/"))
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-.")
+    return cleaned
+
+
+def format_checkpoint_prefix(
+    config_name: str | None = None,
+    run_id: str | None = None,
+) -> str:
+    """Return the per-experiment HF subdirectory (``<config>/<run_id>``)."""
+    cfg_slug = _sanitize_hf_segment(Path(config_name).stem) if config_name else ""
+    run_slug = _sanitize_hf_segment(run_id) if run_id else ""
+    if cfg_slug and run_slug and cfg_slug != run_slug:
+        return f"{cfg_slug}/{run_slug}"
+    return cfg_slug or run_slug
+
+
+def format_checkpoint_upload_name(
+    config_name: str | None,
+    run_id: str | None,
+    step: object,
+    timestamp: str | None = None,
+) -> tuple[str, str]:
+    """Build a non-overwriting ``(path_in_repo, filename)`` for a HF upload.
+
+    Example:
+      ``("colab_10k_v2/v2-50hz-vocos-visreg-10k",
+         "colab_10k_v2-v2-50hz-vocos-visreg-10k-step-001000-20261202_034000.pt")``
+    """
+    cfg_slug = _sanitize_hf_segment(Path(config_name).stem) if config_name else ""
+    run_slug = _sanitize_hf_segment(run_id) if run_id else ""
+    path_in_repo = format_checkpoint_prefix(config_name=config_name, run_id=run_id)
+
+    try:
+        step_tag = f"step-{int(step):06d}"
+    except (TypeError, ValueError):
+        step_slug = _sanitize_hf_segment(str(step)) or "unknown"
+        step_tag = f"step-{step_slug}"
+
+    ts = (
+        _sanitize_hf_segment(timestamp)
+        if timestamp
+        else _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
+    )
+
+    parts: list[str] = []
+    for p in (cfg_slug, run_slug):
+        if p and p not in parts:
+            parts.append(p)
+    if not parts:
+        parts = ["clae"]
+    filename = f"{'-'.join(parts)}-{step_tag}-{ts}.pt"
+    return path_in_repo, filename
+
+
+def _checkpoint_sort_key(repo_path: str) -> tuple[int, int, str, str]:
+    """Rank remote checkpoint files by highest step, then latest UTC timestamp."""
+    m = _STEP_TS_RE.search(Path(repo_path).name)
+    if m:
+        return (1, int(m.group(1)), m.group(2) or "", repo_path)
+    return (0, -1, "", repo_path)
+
+
 # --- fetch-checkpoint ------------------------------------------------------ #
 
 
 def fetch_checkpoint(
-    repo_id: str, dest: Path, filename: str = "last.pt"
+    repo_id: str,
+    dest: Path,
+    filename: str | None = None,
+    *,
+    prefix: str | None = None,
+    config_name: str | None = None,
+    run_id: str | None = None,
 ) -> Optional[Path]:
-    """Download ``filename`` from a HF model repo to ``dest``.
+    """Download a checkpoint from a HF model repo to ``dest``.
+
+    When ``filename`` is omitted (or ``"latest"``) and ``prefix`` or
+    ``config_name``/``run_id`` is provided, lists ``<prefix>/*.pt`` in the repo
+    and downloads the checkpoint with the highest step (tie-breaking by latest
+    timestamp). When none of those are provided, falls back to ``last.pt``.
 
     Returns the local path, or ``None`` if the repo or file doesn't exist yet
     (the first session, before any checkpoint has been published) — the caller
     then starts training fresh instead of resuming.
     """
-    from huggingface_hub import hf_hub_download
+    from huggingface_hub import HfApi, hf_hub_download
 
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    token = os.environ.get("HF_TOKEN")
+
+    if filename and filename != "latest":
+        target_filename = filename
+    else:
+        resolved_prefix = (
+            prefix.strip("/")
+            if prefix
+            else format_checkpoint_prefix(config_name=config_name, run_id=run_id)
+        )
+        if resolved_prefix:
+            try:
+                files = HfApi(token=token).list_repo_files(
+                    repo_id=repo_id, repo_type="model"
+                )
+            except Exception:
+                print(
+                    f"[fetch-ckpt] {repo_id}:{resolved_prefix}/ unavailable — starting fresh."
+                )
+                return None
+            matches = [
+                f
+                for f in files
+                if f.startswith(f"{resolved_prefix}/") and f.endswith(".pt")
+            ]
+            if not matches:
+                print(
+                    f"[fetch-ckpt] no checkpoint under {repo_id}:{resolved_prefix}/ — starting fresh."
+                )
+                return None
+            target_filename = max(matches, key=_checkpoint_sort_key)
+        else:
+            target_filename = "last.pt"
+
     try:
         local = hf_hub_download(
             repo_id=repo_id,
             repo_type="model",
-            filename=filename,
-            token=os.environ.get("HF_TOKEN"),
+            filename=target_filename,
+            token=token,
         )
     except Exception:
-        print(f"[fetch-ckpt] {repo_id}:{filename} unavailable — starting fresh.")
+        print(f"[fetch-ckpt] {repo_id}:{target_filename} unavailable — starting fresh.")
         return None
 
     import shutil
 
     shutil.copyfile(local, dest)
-    print(f"[fetch-ckpt] {repo_id}:{filename} -> {dest}")
+    print(f"[fetch-ckpt] {repo_id}:{target_filename} -> {dest}")
     return dest
 
 
@@ -1348,7 +1467,26 @@ def _add_fetch_checkpoint(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--dest", required=True, help="Local path to write the checkpoint to."
     )
-    p.add_argument("--filename", default="last.pt")
+    p.add_argument(
+        "--filename",
+        default=None,
+        help="Exact file path in repo (default: latest under --prefix/--config-name/--run-id, else last.pt).",
+    )
+    p.add_argument(
+        "--prefix",
+        default=None,
+        help="HF subdirectory prefix to search for the latest step checkpoint.",
+    )
+    p.add_argument(
+        "--config-name",
+        default=None,
+        help="Training config path or stem used to derive the HF subdirectory prefix.",
+    )
+    p.add_argument(
+        "--run-id",
+        default=None,
+        help="Run ID used to derive the HF subdirectory prefix.",
+    )
     p.set_defaults(func=_run_fetch_checkpoint)
 
 
@@ -1356,14 +1494,24 @@ def _run_fetch_checkpoint(args: argparse.Namespace) -> None:
     repo_id = args.repo_id or os.environ.get("HF_MODEL_REPO", _DEFAULT_CKPT_REPO)
     print(f"[housekeeping] fetch-checkpoint: {repo_id} -> {args.dest}")
     fetch_checkpoint(
-        repo_id=repo_id, dest=Path(args.dest), filename=args.filename
+        repo_id=repo_id,
+        dest=Path(args.dest),
+        filename=args.filename,
+        prefix=args.prefix,
+        config_name=args.config_name,
+        run_id=args.run_id,
     )
 
 
 # --- publish-checkpoint ---------------------------------------------------- #
 
 
-def _render_model_card(repo_id: str, step: object, cfg_yaml: str) -> str:
+def _render_model_card(
+    repo_id: str,
+    step: object,
+    cfg_yaml: str,
+    ckpt_filename: str = "last.pt",
+) -> str:
     """Compose a minimal HF model card README with YAML front matter."""
     wandb_project = os.environ.get("WANDB_PROJECT", "")
     wandb_line = f"- W&B project: `{wandb_project}`\n" if wandb_project else ""
@@ -1388,6 +1536,7 @@ def _render_model_card(repo_id: str, step: object, cfg_yaml: str) -> str:
         "- Reconstruction loss: multi-resolution STFT\n\n"
         "## Training\n\n"
         f"- Step: `{step}`\n"
+        f"- Checkpoint: `{ckpt_filename}`\n"
         f"{wandb_line}"
         "\n"
         "## Config\n\n"
@@ -1397,7 +1546,7 @@ def _render_model_card(repo_id: str, step: object, cfg_yaml: str) -> str:
         "## How to load\n\n"
         "```python\n"
         "import torch\n"
-        "ckpt = torch.load('last.pt', map_location='cpu')\n"
+        f"ckpt = torch.load('{ckpt_filename}', map_location='cpu')\n"
         "state_dict = ckpt['model']\n"
         "cfg = ckpt['cfg']\n"
         "```\n"
@@ -1412,8 +1561,17 @@ def publish_checkpoint(
     *,
     step: object | None = None,
     cfg_dict: dict[str, Any] | None = None,
+    config_name: str | None = None,
+    run_id: str | None = None,
+    remote_filename: str | None = None,
+    path_in_repo: str | None = None,
+    timestamp: str | None = None,
 ) -> str:
-    """Push ``last.pt`` + a generated model card + ``config.yaml`` to a HF model repo."""
+    """Push a uniquely named checkpoint + model card + ``config.yaml`` to HF Hub.
+
+    By default uploads to ``<config>/<run_id>/<config>-<run_id>-step-<N>-<UTC>.pt``
+    so neither earlier steps nor other config experiments are ever overwritten.
+    """
     import yaml
     from huggingface_hub import HfApi
 
@@ -1428,15 +1586,42 @@ def publish_checkpoint(
 
     if step is not None and cfg_dict is not None:
         resolved_step: object = step
-        cfg_yaml = yaml.safe_dump(cfg_dict, sort_keys=False)
+        resolved_cfg: dict[str, Any] = cfg_dict
+        cfg_yaml = yaml.safe_dump(resolved_cfg, sort_keys=False)
     else:
         import torch
 
         print(f"[publish] reading checkpoint: {ckpt_path}", flush=True)
         ckpt = torch.load(str(ckpt_path), map_location="cpu")
         resolved_step = step if step is not None else ckpt.get("step", "?")
-        cfg = cfg_dict if cfg_dict is not None else ckpt.get("cfg", {})
-        cfg_yaml = yaml.safe_dump(cfg, sort_keys=False)
+        resolved_cfg = cfg_dict if cfg_dict is not None else ckpt.get("cfg", {})
+        cfg_yaml = yaml.safe_dump(resolved_cfg, sort_keys=False)
+
+    cfg_run_id = (
+        resolved_cfg.get("run", {}).get("run_id")
+        if isinstance(resolved_cfg, dict) and isinstance(resolved_cfg.get("run"), dict)
+        else None
+    )
+    resolved_run_id = run_id or (str(cfg_run_id) if cfg_run_id else None)
+    default_path_in_repo, default_filename = format_checkpoint_upload_name(
+        config_name=config_name,
+        run_id=resolved_run_id,
+        step=resolved_step,
+        timestamp=timestamp,
+    )
+    resolved_path_in_repo = (
+        path_in_repo.strip("/") if path_in_repo is not None else default_path_in_repo
+    )
+    resolved_filename = (
+        _sanitize_hf_segment(remote_filename) if remote_filename else default_filename
+    )
+    if not resolved_filename.endswith(".pt"):
+        resolved_filename = f"{resolved_filename}.pt"
+    remote_rel = (
+        f"{resolved_path_in_repo}/{resolved_filename}"
+        if resolved_path_in_repo
+        else resolved_filename
+    )
 
     try:
         git_hash = (
@@ -1444,20 +1629,23 @@ def publish_checkpoint(
         )
     except Exception:
         git_hash = "unknown"
-    msg = commit_message or f"publish step={resolved_step} git={git_hash}"
-    print(f"[publish] uploading {ckpt_path} -> {repo_id} ({msg})")
+    msg = commit_message or f"publish {remote_rel} step={resolved_step} git={git_hash}"
+    print(f"[publish] uploading {ckpt_path} -> {repo_id}:{remote_rel} ({msg})", flush=True)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
         readme_path = tmp_dir / "README.md"
         readme_path.write_text(
-            _render_model_card(repo_id, resolved_step, cfg_yaml), encoding="utf-8"
+            _render_model_card(
+                repo_id, resolved_step, cfg_yaml, ckpt_filename=resolved_filename
+            ),
+            encoding="utf-8",
         )
         config_path = tmp_dir / "config.yaml"
         config_path.write_text(cfg_yaml, encoding="utf-8")
         # Symlink (or copy fallback) checkpoint into temp upload folder so all 3
         # files land in a single atomic HF commit.
-        staged_ckpt = tmp_dir / "last.pt"
+        staged_ckpt = tmp_dir / resolved_filename
         try:
             staged_ckpt.symlink_to(ckpt_path.resolve())
         except OSError:
@@ -1466,26 +1654,49 @@ def publish_checkpoint(
             shutil.copyfile(ckpt_path, staged_ckpt)
 
         print(
-            f"[publish] uploading last.pt ({ckpt_path.stat().st_size / (1024**3):.2f} GiB) + README.md + config.yaml",
+            f"[publish] uploading {remote_rel} ({ckpt_path.stat().st_size / (1024**3):.2f} GiB) + README.md + config.yaml",
             flush=True,
         )
-        api.upload_folder(
-            folder_path=str(tmp_dir),
-            repo_id=repo_id,
-            repo_type="model",
-            commit_message=msg,
-        )
+        upload_kwargs: dict[str, Any] = {
+            "folder_path": str(tmp_dir),
+            "repo_id": repo_id,
+            "repo_type": "model",
+            "commit_message": msg,
+        }
+        if resolved_path_in_repo:
+            upload_kwargs["path_in_repo"] = resolved_path_in_repo
+        api.upload_folder(**upload_kwargs)
         print("[publish] upload complete", flush=True)
 
     url = f"https://huggingface.co/{repo_id}"
-    print(f"[publish] done: {url}")
+    print(f"[publish] done: {url} ({remote_rel})", flush=True)
     return url
 
 
 def _add_publish_checkpoint(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--ckpt", required=True, help="Path to last.pt")
+    p.add_argument("--ckpt", required=True, help="Path to local checkpoint (.pt)")
     p.add_argument(
         "--repo-id", default=None, help="Default: $HF_MODEL_REPO env."
+    )
+    p.add_argument(
+        "--config-name",
+        default=None,
+        help="Config path or stem included in the remote folder and filename.",
+    )
+    p.add_argument(
+        "--run-id",
+        default=None,
+        help="Run ID included in the remote folder and filename.",
+    )
+    p.add_argument(
+        "--path-in-repo",
+        default=None,
+        help="Override HF subdirectory (empty string for repo root).",
+    )
+    p.add_argument(
+        "--remote-name",
+        default=None,
+        help="Override remote checkpoint filename instead of auto step+timestamp naming.",
     )
     p.add_argument(
         "--public",
@@ -1506,6 +1717,10 @@ def _run_publish_checkpoint(args: argparse.Namespace) -> None:
         repo_id=repo_id,
         commit_message=args.commit_message,
         private=not args.public,
+        config_name=args.config_name,
+        run_id=args.run_id,
+        remote_filename=args.remote_name,
+        path_in_repo=args.path_in_repo,
     )
 
 
