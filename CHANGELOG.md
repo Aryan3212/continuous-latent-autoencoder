@@ -2,6 +2,17 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-02 — v2.1 live-telemetry fixes: Vocos polar iSTFT head, clean+masked `global_local` reconstruction, and 100 ms temporal-difference VISReg
+
+- **Phase-safe loudness & decoder stability (`models/decoder_generator.py`, `configs/colab_10k_v2.yaml`):**
+  - Replaced `3 * n_bins` `(log_mag, cos_raw, sin_raw)` normalization in `TransformerVocosDecoder` (`istft_head="polar"`) with Vocos-style `2 * n_bins` `(log_mag, phase)` (`exp(log_mag) * (cos(phase) + i sin(phase))`), guaranteeing exact unit phase magnitude ($\cos^2 + \sin^2 = 1$), $1$-Lipschitz smooth phase derivatives without origin singularities, and bounded $\le 1$ `log_mag` gradients near silence.
+  - Switched `configs/colab_10k_v2.yaml` to `istft_head: polar`, `wav_l1_weight: 0.0`, `stft.complex_weight: 0.0`, `stft.sc_weight: 0.5`, and `recon_weight: 1.0`, eliminating the phase-uncertainty amplitude shrinkage (`decoder_output_rms = 0.015` vs `input_rms = 0.106`) observed in the live step-2,700 run.
+- **Within-utterance phonetic dynamics & clean view-0 routing (`schema.py`, `train.py`, `configs/colab_10k_v2.yaml`):**
+  - Added `aug.clean_first_global_view` (`true` in `colab_10k_v2.yaml`) so global view 0 (`z_a`) uses the exact unaugmented waveform for both reconstruction and `_OnlineCTCProbe` while global view 1 retains additive noise for JEPA invariance.
+  - Added `loss.recon_views="global_local"` to decode both clean global view 0 (`z_a`) and 25%-masked local view 0 (`z_mask`) against clean `wav_a`, requiring the Conformer to preserve frame-level formants and inpaint masked `40–100 ms` phoneme spans instead of pooling static clip averages.
+  - Added `loss.visreg.temp_diff_weight` (`0.5`) and `temp_diff_lag` (`5` frames = `100 ms` at 50 Hz) to regularize `(p_{b,t+lag} - p_{b,t})` across independent utterances in `per_timestep` VISReg, mathematically forbidding both static speaker-only collapse (`p_rank_per_t == p_rank_utt`) and shared positional shortcuts; lowered encoder `optim.weight_decay` (`5e-2 -> 1e-4`) and `loss.jepa.weight` (`1.0 -> 0.25`) to prevent rank crushing (`z_rank = 7.8`).
+  - Added live `p_rank_res`, `visreg/temp_diff_loss`, and `recon/rms_ratio` W&B diagnostics, set Colab L4/T4 auto-batching to `bs=32, accum=2` (safe ~11.5 GB peak VRAM with `global_local` decoding; `bs=64, accum=1` on A100) with fresh `RUN_ID = "v2_1-50hz-vocos-visreg-10k"` in `colab_train_v2.ipynb`, and added unit tests in `tests/test_v2_components.py`.
+
 ## 2026-12-02 — Non-overwriting HF checkpoint uploads & Colab notebook streaming/resume fixes
 
 - **Non-overwriting Hugging Face checkpoint naming (`scripts/housekeeping.py`, `train.py`):**

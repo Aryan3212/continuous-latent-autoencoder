@@ -87,6 +87,7 @@ class NoiseCfg(_Base):
 
 
 class AugCfg(_Base):
+    clean_first_global_view: bool = False
     waveform_aug_global: WaveAugCfg = Field(default_factory=WaveAugCfg)
     waveform_aug_local: WaveAugCfg | None = None
     waveform_aug_local_mask: SpanMaskCfg = Field(default_factory=SpanMaskCfg)
@@ -258,6 +259,8 @@ class VISRegCfg(_Base):
     num_projections: int = Field(256, ge=1)
     mode: Literal["pooled", "per_timestep"] = "pooled"
     utt_weight: float = Field(0.0, ge=0.0)
+    temp_diff_weight: float = Field(0.0, ge=0.0)
+    temp_diff_lag: int = Field(5, ge=1)
     global_views_only: bool = False
 
 
@@ -286,7 +289,7 @@ class AdvCfg(_Base):
 
 class LossCfg(_Base):
     recon_type: Literal["stft", "mel"] = "stft"
-    recon_views: Literal["global", "local", "all"] = "global"
+    recon_views: Literal["global", "local", "global_local", "all"] = "global"
     recon_weight: float = 0.005
     wav_l1_weight: float = Field(0.0, ge=0.0)
     recon_log_start_step: int = 1000

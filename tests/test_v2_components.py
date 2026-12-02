@@ -14,7 +14,14 @@ from train import _OnlineCTCProbe, _char_edit_distance, _ctc_greedy_decode
 def test_colab_10k_v2_config_builds_and_runs_exact_50hz_forward_backward() -> None:
     cfg = load_config("configs/colab_10k_v2.yaml")
     assert cfg.model.projector.output_dim == 64
-    assert cfg.model.decoder.istft_head == "complex"
+    assert cfg.model.decoder.istft_head == "polar"
+    assert cfg.aug.clean_first_global_view is True
+    assert cfg.loss.recon_views == "global_local"
+    assert cfg.loss.wav_l1_weight == 0.0
+    assert cfg.loss.stft.complex_weight == 0.0
+    assert cfg.loss.visreg.temp_diff_weight == 0.5
+    assert cfg.loss.visreg.temp_diff_lag == 5
+    assert cfg.optim.weight_decay == 1.0e-4
     assert cfg.data.repeat_short_clips is True
     assert cfg.loss.visreg.global_views_only is True
     assert cfg.train.online_probe.enabled is True
@@ -36,10 +43,13 @@ def test_colab_10k_v2_config_builds_and_runs_exact_50hz_forward_backward() -> No
     p = model.projector(z)
     assert p.shape == (2, 64, 150)
 
-    # Per-timestep VISReg across independent utterances (N=T', B=2, D=64)
+    # Per-timestep + temporal-difference VISReg across utterances
     p_per_t = p.permute(2, 0, 1).contiguous()
     l_vis, terms = visreg.forward_with_terms(p_per_t)
-    assert torch.isfinite(l_vis)
+    lag = cfg.loss.visreg.temp_diff_lag
+    p_diff = p_per_t[lag:] - p_per_t[:-lag]
+    l_diff, _ = visreg.forward_with_terms(p_diff)
+    assert torch.isfinite(l_vis) and torch.isfinite(l_diff)
     assert set(terms.keys()) == {
         "visreg/center_loss",
         "visreg/scale_loss",
@@ -55,26 +65,66 @@ def test_colab_10k_v2_config_builds_and_runs_exact_50hz_forward_backward() -> No
     assert wav_hat_auto.shape == wav.shape
 
     l_recon, stats = stft_loss(wav_hat, wav)
-    assert "stft_complex" in stats
+    assert "stft_complex" not in stats
     assert torch.isfinite(l_recon)
 
-    total = l_recon + l_vis
+    total = l_recon + l_vis + cfg.loss.visreg.temp_diff_weight * l_diff
     total.backward()
     assert model.encoder.mask_token is not None
     assert model.encoder.mask_token.grad is not None
     assert torch.isfinite(model.encoder.mask_token.grad).all()
 
 
-def test_polar_istft_head_remains_supported_and_finite() -> None:
+def test_complex_istft_head_and_complex_stft_loss_remain_supported_and_finite() -> None:
     cfg = load_config("configs/colab_10k_v2.yaml")
-    cfg.model.decoder.istft_head = "polar"
+    cfg.model.decoder.istft_head = "complex"
+    cfg.loss.stft.complex_weight = 1.0
     model = Autoencoder(cfg.model)
+    stft_loss = MultiResSTFTLoss(cfg.loss.stft)
+    wav = torch.randn(2, 1, 16000)
     z = torch.randn(2, 384, 50, requires_grad=True)
     wav_hat = model.decoder(z, target_len=16000)
     assert wav_hat.shape == (2, 1, 16000)
-    wav_hat.abs().mean().backward()
+    l_recon, stats = stft_loss(wav_hat, wav)
+    assert "stft_complex" in stats
+    l_recon.backward()
     assert z.grad is not None
     assert torch.isfinite(z.grad).all()
+
+
+def test_visreg_temp_diff_catches_static_speaker_and_positional_cheats() -> None:
+    torch.manual_seed(0)
+    reg = VISReg(
+        VISRegCfg(
+            num_projections=64,
+            mode="per_timestep",
+            temp_diff_weight=0.5,
+            temp_diff_lag=5,
+        )
+    )
+    B, T, D, lag = 32, 40, 16, 5
+
+    # Cheat 1 (v2.0 live failure): static speaker vector u_b ~ N(0, I) constant over time t.
+    u_speaker = torch.randn(B, 1, D).expand(B, T, D).clone()
+    # Cheat 2: static speaker vector + deterministic positional encoding shared across b.
+    pos_code = torch.randn(1, T, D)
+    u_plus_pos = u_speaker + pos_code
+    # Desired regime: 50% static speaker + 50% dynamic utterance-specific phoneme trajectory.
+    phoneme_traj = torch.randn(B, T, D)
+    healthy = (u_speaker + phoneme_traj) / (2.0 ** 0.5)
+
+    def _combined_visreg(p_btp: torch.Tensor) -> float:
+        l_frame = reg(p_btp.permute(1, 0, 2).contiguous())
+        p_diff = p_btp[:, lag:, :] - p_btp[:, :-lag, :]
+        l_diff = reg(p_diff.permute(1, 0, 2).contiguous())
+        return float((l_frame + 0.5 * l_diff).item())
+
+    loss_static = _combined_visreg(u_speaker)
+    loss_pos_cheat = _combined_visreg(u_plus_pos)
+    loss_healthy = _combined_visreg(healthy)
+
+    assert loss_static > 5.0 * loss_healthy
+    assert loss_pos_cheat > 5.0 * loss_healthy
 
 
 def test_mask_token_receives_zero_grad_when_unmasked_for_ddp_safety() -> None:

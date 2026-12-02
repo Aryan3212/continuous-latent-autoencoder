@@ -6,10 +6,10 @@
 #     with repeat-cropping for short clips (no trailing zero-pad silence frames).
 #   - 8-layer LayerNorm Conformer (no BatchNorm train/eval shift, no mHC,
 #     learnable [MASK] token, 25% single-phoneme 40-100ms feature-only local masking).
-#   - Hybrid 4-layer RoPE Transformer + 2-block Vocos ConvNeXt + FP32 direct complex iSTFT decoder.
-#   - Phase-aware MR-STFT (mag + log-mag + complex=1.0) + Waveform L1 (2.0).
-#   - Global-views-only FP32 per-timestep (G*T', B, P=64) VISReg.
-#   - Separate decoder optimizer & gradient clipping so decoder never starves encoder.
+#   - Hybrid 4-layer RoPE Transformer + 2-block Vocos ConvNeXt + FP32 polar (log_mag, phase) iSTFT decoder.
+#   - Phase-shift-invariant MR-STFT (sc=0.5 + mag=1.0 + log-mag=1.0) on clean global + masked local views.
+#   - Global-views-only FP32 per-timestep + 100ms temporal-difference VISReg (P=64).
+#   - Separate decoder optimizer & gradient clipping + light encoder weight decay (1e-4).
 #   - Detached in-loop online linear CTC probe + held-out validation CER every 500 steps.
 
 run:
@@ -23,7 +23,7 @@ run:
   wandb:
     enabled: true
     project: "continuous-latent-ae"
-    name: "v2-50hz-vocos-visreg-10k-bengaliai"
+    name: "v2_1-50hz-vocos-visreg-10k-bengaliai"
 
 data:
   sample_rate: 16000
@@ -38,6 +38,7 @@ data:
   repeat_short_clips: true        # Repeat short clips instead of zero-padding trailing frames
 
 aug:
+  clean_first_global_view: true   # Keep global view 0 exact clean wav for recon & online CTC probe
   waveform_aug_global:
     enabled: true
     noise_prob: 0.4
@@ -118,7 +119,7 @@ model:
     istft_n_fft: 640              # Exact 4x COLA with win=640, hop=160 (100 Hz = 2x latent rate)
     istft_hop_length: 160
     istft_win_length: 640
-    istft_head: complex           # Direct FP32 (real, imag) iSTFT head without polar phase singularity
+    istft_head: polar             # Vocos-style (log_mag, phase) -> exp(log_mag)*(cos p + i sin p)
   projector:
     hidden_dim: 512               # Lean 1-hidden-layer MLP so projector cannot decouple p from z
     output_dim: 64                # Unbottlenecked P=64 projection space for sliced VISReg
@@ -126,9 +127,9 @@ model:
 
 loss:
   recon_type: stft
-  recon_views: global
-  recon_weight: 0.25              # Balanced against O(0.1-1.0) JEPA + VISReg into encoder
-  wav_l1_weight: 2.0              # Direct phase & sample alignment -> positive SI-SDR
+  recon_views: global_local       # Decode clean global-0 + 25%-masked local-0 so encoder must inpaint phonemes
+  recon_weight: 1.0               # Full-strength spectral signal into encoder + decoder
+  wav_l1_weight: 0.0              # Avoid phase-uncertainty amplitude shrinkage on 50 Hz SSL bottleneck
   recon_log_start_step: 10
   reg_type: visreg
   stft:
@@ -138,12 +139,12 @@ loss:
     center: true
     window: hann
     logmag_eps: 1.0e-3
-    sc_weight: 0.1
+    sc_weight: 0.5                # Strong spectral convergence keeps output loudness matched
     mag_weight: 1.0
     logmag_weight: 1.0
-    complex_weight: 1.0           # Multi-scale complex phase loss (deterministic, no GAN)
+    complex_weight: 0.0           # Avoid raw complex phase-uncertainty volume shrinkage
   jepa:
-    weight: 1.0
+    weight: 0.25                  # Balanced against recon_weight=1.0 so JEPA doesn't flatten temporal detail
     num_globals: 2
     num_locals: 2
     stop_grad_target: false       # Heuristic-free symmetric LeJEPA/VISReg objective
@@ -152,6 +153,8 @@ loss:
     num_projections: 256
     mode: per_timestep            # Tests each (global_view, t) across independent utterances B
     utt_weight: 0.0               # Pure per_timestep avoids Cauchy-Schwarz temporal smoothing
+    temp_diff_weight: 0.5         # Enforces isotropic 100ms syllable-transition dynamics (kills static speaker cheat)
+    temp_diff_lag: 5              # 5 frames @ 50 Hz = 100 ms
     global_views_only: true       # Apply VISReg to unmasked global views only
   adv:
     enabled: false
@@ -160,7 +163,7 @@ optim:
   lr: 5.0e-4
   betas: [0.9, 0.999]
   eps: 1.0e-8
-  weight_decay: 5.0e-2            # Matches LeJEPA regularization strength
+  weight_decay: 1.0e-4            # Light encoder weight decay preserves high-rank phonetic latents
   grad_clip: 1.0
   separate_decoder_optim: true
   decoder_lr: 5.0e-4

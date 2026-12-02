@@ -992,6 +992,7 @@ def main() -> None:
             print(f"  {'disc(MPD)':<10} {_d_params:>12,}  (adversarial, separate optimizer; "
                   f"input = {recon_type} spectrogram, {disc_spec.n_bins} bins)")
 
+    clean_first_global = cfg.aug.clean_first_global_view
     aug_global_cfg = cfg.aug.waveform_aug_global
     aug_local_cfg = cfg.aug.waveform_aug_local or aug_global_cfg
     wave_mask_cfg = cfg.aug.waveform_aug_local_mask
@@ -1172,6 +1173,8 @@ def main() -> None:
     reg_w = cfg.loss.sigreg.weight if reg_type == "sigreg" else cfg.loss.visreg.weight
     visreg_mode = cfg.loss.visreg.mode
     visreg_utt_w = cfg.loss.visreg.utt_weight
+    visreg_temp_diff_w = cfg.loss.visreg.temp_diff_weight
+    visreg_temp_diff_lag = cfg.loss.visreg.temp_diff_lag
     visreg_global_only = cfg.loss.visreg.global_views_only
     # The Gaussianisation loss is gathered across ranks (see loop); DDP averages
     # gradients by 1/W, so scaling its term by world_size restores the single-GPU
@@ -1311,8 +1314,10 @@ def main() -> None:
             # Build waveform views in FP32 outside autocast so FIR low-pass
             # filtering and SNR noise scaling stay numerically exact on FP16 GPUs.
             view_wavs = [
-                apply_waveform_augment(wav_a, sr, aug_global_cfg)
-                for _ in range(num_globals)
+                wav_a
+                if (gi == 0 and clean_first_global)
+                else apply_waveform_augment(wav_a, sr, aug_global_cfg)
+                for gi in range(num_globals)
             ]
             wave_masks = (
                 make_span_masks(num_locals * B, n_frames_per_segment, wave_mask_cfg).to(
@@ -1432,6 +1437,21 @@ def main() -> None:
                         l_reg = l_reg + visreg_utt_w * l_reg_utt
                         reg_stats["visreg/utt_loss"] = l_reg_utt.detach()
                         reg_stats["l_vis"] = l_reg.detach()
+                    if visreg_temp_diff_w > 0.0 and t_steps > 1:
+                        # Temporal-difference VISReg across utterances on (p_{b,t+lag} - p_{b,t}):
+                        # static speaker vectors cancel to 0 (penalized by scale_loss) and
+                        # deterministic positional encodings cancel across b (penalized by
+                        # center/scale_loss), forcing genuine per-utterance phonetic dynamics.
+                        lag = min(visreg_temp_diff_lag, t_steps - 1)
+                        p_diff = p_global_bvtp[:, :, lag:, :] - p_global_bvtp[:, :, :-lag, :]
+                        vis_diff_pop = p_diff.permute(1, 2, 0, 3).reshape(
+                            n_vis_views * (t_steps - lag), b_global, D_lat
+                        )
+                        diff_center, diff_scale, diff_shape = reg.terms(vis_diff_pop)
+                        l_reg_diff = diff_scale + diff_shape + diff_center
+                        l_reg = l_reg + visreg_temp_diff_w * l_reg_diff
+                        reg_stats["visreg/temp_diff_loss"] = l_reg_diff.detach()
+                        reg_stats["l_vis"] = l_reg.detach()
                 else:  # legacy pooled visreg (N=1, B=T'*V*B_global)
                     sig_global = _gather_with_grad(sig_flat, world_size, rank)
                     l_reg, visreg_stats = reg.forward_with_terms(sig_global.unsqueeze(0))
@@ -1447,6 +1467,9 @@ def main() -> None:
                 elif recon_views == "local":
                     z_dec = z_cat[g:]
                     clean_targets = wav_a.repeat(num_locals, 1, 1)
+                elif recon_views == "global_local":
+                    z_dec = torch.cat((z_a, z_mask), dim=0)
+                    clean_targets = wav_a.repeat(2, 1, 1)
                 else:  # all
                     z_dec = z_cat
                     clean_targets = wav_a.repeat(num_views, 1, 1)
@@ -1597,6 +1620,7 @@ def main() -> None:
                 xhat32 = x_hat.detach().float()
                 input_rms = wav32.square().mean().sqrt()
                 decoder_output_rms = output32.square().mean().sqrt()
+                recon_rms_ratio = xhat32.square().mean().sqrt() / input_rms.clamp_min(1.0e-6)
                 decoder_tanh_saturation_frac = (
                     output32.abs() >= _TANH_SATURATION_ABS
                 ).float().mean()
@@ -1618,6 +1642,7 @@ def main() -> None:
                 "z_to_norm_ratio": z_to_norm_ratio.detach(),
                 "input_rms": input_rms,
                 "decoder_output_rms": decoder_output_rms,
+                "recon/rms_ratio": recon_rms_ratio,
                 "decoder_tanh_saturation_frac": decoder_tanh_saturation_frac,
                 "objective/recon_raw": l_recon.detach(),
                 "objective/recon_weighted": (recon_w * l_recon + wav_l1_w * l_wav).detach(),
@@ -1951,6 +1976,11 @@ def main() -> None:
                             .mean()
                             .item()
                         )
+                    if p_g0_btp.size(1) >= 2:
+                        p_res = (
+                            p_g0_btp - p_g0_btp.mean(dim=1, keepdim=True)
+                        ).reshape(-1, p_g0_btp.size(2))
+                        log_stats["p_rank_res"] = _participation_ratio(p_res).item()
                     log_stats.update(
                         representation_distribution_stats(z_frames, prefix="latent/z")
                     )

@@ -35,9 +35,9 @@ top-level state-dict prefixes:
   FiLM residual blocks) or `decoder_type: transformer_istft`
   (`TransformerVocosDecoder`, v2 Pre-LN RoPE Transformer blocks at latent rate
   + linear interpolation to STFT grid + Vocos ConvNeXt blocks + FP32 `norm_out`
-  and `head` with direct `(real, imag)` `istft_head: complex` or hardened
-  `istft_head: polar` `torch.istft`, inferring `samples_per_frame` dynamically
-  when `target_len=None`).
+  and `head` with direct `(real, imag)` `istft_head: complex` or Vocos-style
+  `(log_mag, phase)` `istft_head: polar` `exp(log_mag) * (cos(phase) + i sin(phase))`
+  `torch.istft`, inferring `samples_per_frame` dynamically when `target_len=None`).
 
 Supporting modules:
 
@@ -60,15 +60,18 @@ Gaussianisation run in FP32 even under FP16/BF16 network autocast.
 
 View construction:
 
-- Globals use `aug.waveform_aug_global` and optional `aug.frontend_frame_global_mask`;
+- Globals use `aug.waveform_aug_global` (with optional `aug.clean_first_global_view=true`
+  keeping global view 0 exact clean `wav_a` for reconstruction and the online CTC
+  probe) and optional `aug.frontend_frame_global_mask`;
   locals may override it with `aug.waveform_aug_local` and add a waveform-aligned
   span mask.
 - Local frontend frames can receive an independent span mask (zeroed or replaced
   by the encoder's learnable `mask_token` when `model.encoder.use_mask_token=true`)
   and Gaussian noise before the encoder.
 - Decoder inputs receive their configured independent span mask and Gaussian
-  noise regardless of whether global, local, or all views are selected.
-- `loss.recon_views` selects global-view, local-view, or all-view reconstruction
+  noise regardless of whether global, local, global+local, or all views are selected.
+- `loss.recon_views` selects `global` (view 0), `local` (all local views),
+  `global_local` (clean global view 0 + masked local view 0), or `all` reconstruction
   against the clean waveform; when multiple views are selected, their losses are
   averaged. The GAN uses the first selected reconstruction view.
 
@@ -79,9 +82,11 @@ Conceptual generator objective:
 `loss.visreg.mode` selects legacy `pooled` (`N=1`) or v2 `per_timestep`
 (`(V_vis*T', B_global, P)` across independent utterances with unit-RMS-normalized
 finite-batch quantile targets, `global_views_only: true` to regularize unmasked
-global views only, plus optional scale-free `utt_weight`-weighted center+shape
-utterance-mean VISReg on `(V_vis, B_global, P)`, default `0.0` in v2 to avoid
-temporal smoothing).
+global views only, optional `temp_diff_weight` / `temp_diff_lag` VISReg across
+utterances on `(p_{b,t+lag} - p_{b,t})` to forbid time-constant speaker collapse
+and deterministic positional shortcuts, plus optional scale-free `utt_weight`-weighted
+center+shape utterance-mean VISReg on `(V_vis, B_global, P)`, default `0.0` in v2
+to avoid temporal smoothing).
 `optim.separate_decoder_optim: true` gives `decoder` its own AdamW optimizer
 (zero weight decay on `decoder.head`), cosine schedule, atomic FP16
 `GradScaler` backoff, and gradient clip (`decoder_grad_clip`) independent of

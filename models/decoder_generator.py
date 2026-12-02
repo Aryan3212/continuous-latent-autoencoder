@@ -193,9 +193,13 @@ class TransformerVocosDecoder(nn.Module):
                 nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
                 nn.init.zeros_(self.head.bias)
         elif self.istft_head == "polar":
-            self.head = nn.Linear(cfg.d_model, 3 * self.n_bins)
-            # Start log-magnitude quiet so step-0 reconstructions stay bounded.
+            self.head = nn.Linear(cfg.d_model, 2 * self.n_bins)
+            # Vocos-style (log_mag, phase) head: start log-magnitude quiet and phase
+            # centered so step-0 reconstructions stay bounded while cos^2 + sin^2 == 1
+            # identically (zero origin singularity and zero phase-uncertainty shrinkage).
             with torch.no_grad():
+                nn.init.normal_(self.head.weight, mean=0.0, std=0.02)
+                nn.init.zeros_(self.head.bias)
                 self.head.bias[: self.n_bins].fill_(-2.0)
         else:
             raise ValueError(
@@ -250,12 +254,9 @@ class TransformerVocosDecoder(nn.Module):
                 scale = (max_mag / mag).clamp_max(1.0)
                 spec = torch.complex(re * scale, im * scale)
             else:
-                log_mag, cos_raw, sin_raw = spec_params32.chunk(3, dim=1)
+                log_mag, phase = spec_params32.chunk(2, dim=1)
                 mag = torch.exp(log_mag.clamp(-12.0, 5.5))
-                unit_norm = torch.sqrt(cos_raw.square() + sin_raw.square() + 1.0e-4).clamp_min(1.0e-2)
-                cos_p = cos_raw / unit_norm
-                sin_p = sin_raw / unit_norm
-                spec = torch.complex(mag * cos_p, mag * sin_p)
+                spec = torch.complex(mag * torch.cos(phase), mag * torch.sin(phase))
             win = self.window.to(device=spec.device, dtype=torch.float32)
             wav = torch.istft(
                 spec,
