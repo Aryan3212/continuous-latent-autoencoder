@@ -2,6 +2,16 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-10 — v2.2 cleanups: unpadded + middle-layer online CTC probe, NaN-free grad-norm logging, calmer Conformer optimizer, and 5k ablation knobs
+
+- **Online CTC probe & telemetry cleanup (`train.py`):**
+  - Stored exact unpadded waveforms (`wav[:valid_samples]`) in `_OnlineCTCProbe` validation items and evaluated clips individually without trailing zeros, removing the zero-padding train/eval mismatch against `repeat_short_clips: true` that caused `probe/val_cer` / `val_nonempty_frac` oscillation.
+  - Added a second detached linear CTC probe on the middle Conformer layer (`n_layers // 2`, captured via forward hook with zero DDP tuple overhead) logging `probe/mid_online_ctc_loss`, `probe/mid_val_cer`, and `probe/mid_val_nonempty_frac` alongside final layer `z` (backward-compatible with existing checkpoints).
+  - Filtered non-finite FP16 `GradScaler` overflow checks out of `optim/*_grad_norm_preclip` averages/maxes (keeping overflow tracking in `optim/nonfinite_grad_total` and `amp/skipped_update_fraction`) and clamped denominators in `_reduce_metric_totals` to eliminate `Inf`/`NaN` dots on W&B charts.
+- **Conformer stability & fast 5k ablation workflow (`configs/colab_10k_v2.yaml`, `kaggle_train_v2.ipynb`, `colab_train_v2.ipynb`, `tests/test_v2_components.py`):**
+  - Tuned Conformer optimizer defaults (`optim.lr: 3.0e-4`, `optim.betas: [0.9, 0.98]`, `optim.grad_clip: 2.0`, keeping `decoder_lr: 5.0e-4`) and probe LR (`5.0e-4`) to smooth out the step `2k–6k` post-warmup oscillation observed in `v2_1-10k-kg`.
+  - Added `MAX_STEPS` (default `5000`, auto-syncing cosine `total_steps` and `warmup_steps`) and `EXTRA_OVERRIDES` ablation knobs to both notebooks, persisted small eval summaries + 5 audio clips to `/kaggle/working/eval_outputs/{RUN_ID}/` in Kaggle Cell 7, and expanded unit tests in `tests/test_v2_components.py`.
+
 ## 2026-12-02 — Added standalone Kaggle v2 training notebook (`kaggle_train_v2.ipynb`)
 
 - Copied `colab_train_v2.ipynb` into `kaggle_train_v2.ipynb` adapted directly for Kaggle Notebooks: `/kaggle/working` repo checkout, `kaggle_secrets.UserSecretsClient`, fast ~5-second `train.csv`-only manifest building (zero FUSE `stat()`/`scandir` over 963k MP3s on `/kaggle/input/bengaliai-speech`), temporary run storage under `/kaggle/tmp/runs` (avoiding the 20 GB `/kaggle/working` cap while keeping HF Hub auto-publish/resume), and `torch.distributed.run` DDP support for `GPU T4 x2` (`bs=32/gpu, accum=1, B_global=64`). Also replaced per-row `Path.resolve()` with `os.path.abspath()` in `scripts/housekeeping.py` `build_manifests_only` to eliminate millions of redundant `lstat()` syscalls.

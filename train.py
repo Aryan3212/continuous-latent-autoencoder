@@ -223,7 +223,7 @@ def _char_edit_distance(ref: str, hyp: str) -> int:
 
 
 class _OnlineCTCProbe:
-    """Detached in-loop linear CTC probe on encoder latents z."""
+    """Detached in-loop linear CTC probe on final (and optional middle) encoder latents."""
 
     def __init__(
         self,
@@ -234,6 +234,9 @@ class _OnlineCTCProbe:
         opt: torch.optim.AdamW,
         device: torch.device,
         val_items: list[tuple[torch.Tensor, int, str]],
+        mid_layer_idx: int | None = None,
+        mid_head: torch.nn.Sequential | None = None,
+        mid_opt: torch.optim.AdamW | None = None,
     ) -> None:
         self.id2ch = id2ch
         self.ch2id = ch2id
@@ -241,6 +244,10 @@ class _OnlineCTCProbe:
         self.opt = opt
         self.device = device
         self.val_items = val_items
+        self.mid_layer_idx = mid_layer_idx
+        self.mid_head = mid_head
+        self.mid_opt = mid_opt
+        self.last_mid_loss: torch.Tensor | None = None
 
     @classmethod
     def from_config(
@@ -292,6 +299,20 @@ class _OnlineCTCProbe:
             lr=pcfg.lr,
             weight_decay=pcfg.weight_decay,
         )
+        mid_layer_idx: int | None = None
+        mid_head: torch.nn.Sequential | None = None
+        mid_opt: torch.optim.AdamW | None = None
+        if cfg.model.encoder.n_layers >= 4 and not cfg.model.encoder.mhc.enabled:
+            mid_layer_idx = cfg.model.encoder.n_layers // 2 - 1
+            mid_head = torch.nn.Sequential(
+                torch.nn.LayerNorm(d_model),
+                torch.nn.Linear(d_model, len(id2ch)),
+            ).to(device)
+            mid_opt = torch.optim.AdamW(
+                mid_head.parameters(),
+                lr=pcfg.lr,
+                weight_decay=pcfg.weight_decay,
+            )
         val_items: list[tuple[torch.Tensor, int, str]] = []
         if is_main and dcfg.val_manifest and pathlib.Path(dcfg.val_manifest).is_file():
             val_ds = AudioDataset(
@@ -327,11 +348,19 @@ class _OnlineCTCProbe:
                 ref_text = "".join(c for c in raw_text.lower() if c != "\n")
                 if not ref_text.strip():
                     continue
-                val_items.append((sample["wav"].detach().cpu(), valid_samples, ref_text))
+                # Store exact unpadded waveform so eval never feeds unseen trailing zeros
+                # into bidirectional Conformer attention (repeat_short_clips=True in train).
+                unpadded_wav = sample["wav"][:valid_samples].detach().cpu().contiguous()
+                val_items.append((unpadded_wav, valid_samples, ref_text))
         if is_main:
+            mid_desc = (
+                f", mid_layer={mid_layer_idx + 1}/{cfg.model.encoder.n_layers}"
+                if mid_layer_idx is not None
+                else ""
+            )
             print(
                 f"[probe] online CTC probe enabled: vocab_size={len(id2ch)}, "
-                f"val_samples={len(val_items)}",
+                f"val_samples={len(val_items)}{mid_desc}",
                 flush=True,
             )
         return cls(
@@ -341,6 +370,9 @@ class _OnlineCTCProbe:
             opt=opt,
             device=device,
             val_items=val_items,
+            mid_layer_idx=mid_layer_idx,
+            mid_head=mid_head,
+            mid_opt=mid_opt,
         )
 
     def encode_text(self, text: str) -> list[int]:
@@ -348,17 +380,63 @@ class _OnlineCTCProbe:
 
     def zero_grad(self) -> None:
         self.opt.zero_grad(set_to_none=True)
+        if self.mid_opt is not None:
+            self.mid_opt.zero_grad(set_to_none=True)
 
     def state_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "head": self.head.state_dict(),
             "optimizer": self.opt.state_dict(),
             "id2ch": list(self.id2ch),
         }
+        if self.mid_head is not None and self.mid_opt is not None:
+            out["mid_layer_idx"] = self.mid_layer_idx
+            out["mid_head"] = self.mid_head.state_dict()
+            out["mid_optimizer"] = self.mid_opt.state_dict()
+        return out
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.head.load_state_dict(state["head"], strict=True)
         self.opt.load_state_dict(state["optimizer"])
+        if (
+            self.mid_head is not None
+            and self.mid_opt is not None
+            and state.get("mid_head") is not None
+            and state.get("mid_optimizer") is not None
+            and state.get("mid_layer_idx") == self.mid_layer_idx
+        ):
+            self.mid_head.load_state_dict(state["mid_head"], strict=True)
+            self.mid_opt.load_state_dict(state["mid_optimizer"])
+
+    def _backward_head(
+        self,
+        head: torch.nn.Sequential,
+        z_src: torch.Tensor,
+        *,
+        idx_t: torch.Tensor,
+        targets_1d: torch.Tensor,
+        input_lengths: torch.Tensor,
+        target_lengths: torch.Tensor,
+        grad_accum: int,
+    ) -> torch.Tensor | None:
+        head.train()
+        z_probe = z_src.detach().float()
+        with torch.amp.autocast("cuda", enabled=False):
+            x_sub = z_probe.index_select(0, idx_t).transpose(1, 2).contiguous()
+            logits = head(x_sub)
+            log_probs = F.log_softmax(logits, dim=-1).transpose(0, 1).contiguous()
+            ctc_loss = F.ctc_loss(
+                log_probs,
+                targets_1d,
+                input_lengths,
+                target_lengths,
+                blank=0,
+                zero_infinity=True,
+            )
+        if torch.isfinite(ctc_loss):
+            (ctc_loss / grad_accum).backward()
+            return ctc_loss.detach()
+        return None
 
     def backward_microbatch(
         self,
@@ -368,18 +446,19 @@ class _OnlineCTCProbe:
         seg_samples: int,
         samples_per_frame: int,
         grad_accum: int,
+        z_mid: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
+        self.last_mid_loss = None
         if "orig_samples" not in batch or "meta" not in batch:
             return None
-        z_probe = z_a.detach().float()
         orig_list = batch["orig_samples"]
         metas = batch["meta"]
-        t_max = z_probe.size(-1)
+        t_max = z_a.size(-1)
         valid_idx: list[int] = []
         in_lens: list[int] = []
         tgt_lens: list[int] = []
         flat_targets: list[int] = []
-        for b in range(z_probe.size(0)):
+        for b in range(z_a.size(0)):
             orig_s = int(orig_list[b])
             if not (0 < orig_s <= seg_samples):
                 continue
@@ -399,30 +478,39 @@ class _OnlineCTCProbe:
             flat_targets.extend(target_ids)
         if not valid_idx:
             return None
-        self.head.train()
-        with torch.amp.autocast("cuda", enabled=False):
-            idx_t = torch.tensor(valid_idx, device=self.device, dtype=torch.long)
-            x_sub = z_probe.index_select(0, idx_t).transpose(1, 2).contiguous()
-            logits = self.head(x_sub)
-            log_probs = F.log_softmax(logits, dim=-1).transpose(0, 1).contiguous()
-            targets_1d = torch.tensor(flat_targets, device=self.device, dtype=torch.long)
-            input_lengths = torch.tensor(in_lens, device=self.device, dtype=torch.long)
-            target_lengths = torch.tensor(tgt_lens, device=self.device, dtype=torch.long)
-            ctc_loss = F.ctc_loss(
-                log_probs,
-                targets_1d,
-                input_lengths,
-                target_lengths,
-                blank=0,
-                zero_infinity=True,
+        idx_t = torch.tensor(valid_idx, device=self.device, dtype=torch.long)
+        targets_1d = torch.tensor(flat_targets, device=self.device, dtype=torch.long)
+        input_lengths = torch.tensor(in_lens, device=self.device, dtype=torch.long)
+        target_lengths = torch.tensor(tgt_lens, device=self.device, dtype=torch.long)
+        final_loss = self._backward_head(
+            self.head,
+            z_a,
+            idx_t=idx_t,
+            targets_1d=targets_1d,
+            input_lengths=input_lengths,
+            target_lengths=target_lengths,
+            grad_accum=grad_accum,
+        )
+        if self.mid_head is not None and z_mid is not None:
+            self.last_mid_loss = self._backward_head(
+                self.mid_head,
+                z_mid,
+                idx_t=idx_t,
+                targets_1d=targets_1d,
+                input_lengths=input_lengths,
+                target_lengths=target_lengths,
+                grad_accum=grad_accum,
             )
-        if torch.isfinite(ctc_loss):
-            (ctc_loss / grad_accum).backward()
-            return ctc_loss.detach()
-        return None
+        return final_loss
 
-    def step(self, *, distributed: bool) -> None:
-        has_local = any(p.grad is not None for p in self.head.parameters())
+    def _step_head(
+        self,
+        head: torch.nn.Sequential,
+        opt: torch.optim.AdamW,
+        *,
+        distributed: bool,
+    ) -> None:
+        has_local = any(p.grad is not None for p in head.parameters())
         if distributed:
             active_ranks = torch.tensor(
                 [1.0 if has_local else 0.0], device=self.device, dtype=torch.float32
@@ -430,18 +518,23 @@ class _OnlineCTCProbe:
             dist.all_reduce(active_ranks, op=dist.ReduceOp.SUM)
             n_active = active_ranks.item()
             if n_active == 0.0:
-                self.opt.zero_grad(set_to_none=True)
+                opt.zero_grad(set_to_none=True)
                 return
-            for p in self.head.parameters():
+            for p in head.parameters():
                 if p.grad is None:
                     p.grad = torch.zeros_like(p)
                 dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
                 p.grad.div_(n_active)
         elif not has_local:
             return
-        torch.nn.utils.clip_grad_norm_(self.head.parameters(), 5.0)
-        self.opt.step()
-        self.opt.zero_grad(set_to_none=True)
+        torch.nn.utils.clip_grad_norm_(head.parameters(), 5.0)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+
+    def step(self, *, distributed: bool) -> None:
+        self._step_head(self.head, self.opt, distributed=distributed)
+        if self.mid_head is not None and self.mid_opt is not None:
+            self._step_head(self.mid_head, self.mid_opt, distributed=distributed)
 
     @torch.no_grad()
     def evaluate(
@@ -457,36 +550,61 @@ class _OnlineCTCProbe:
             return {}
         was_head_train = self.head.training
         self.head.eval()
+        want_mid = self.mid_head is not None and self.mid_layer_idx is not None
+        was_mid_train = self.mid_head.training if self.mid_head is not None else False
+        if self.mid_head is not None:
+            self.mid_head.eval()
         total_char_edits = 0
         total_ref_chars = 0
         nonempty_count = 0
+        mid_char_edits = 0
+        mid_nonempty_count = 0
         try:
-            for start in range(0, len(self.val_items), 32):
-                chunk = self.val_items[start : start + 32]
-                wav_b = (
-                    torch.stack([it[0] for it in chunk], dim=0)
-                    .unsqueeze(1)
-                    .to(self.device, non_blocking=True)
-                )
+            for wav_1d, valid_s, ref_text in self.val_items:
+                wav_b = wav_1d.view(1, 1, -1).to(self.device, non_blocking=True)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    z_val = encoder(frontend(wav_b)).float()
+                    h0 = frontend(wav_b)
+                    if want_mid:
+                        z_val, all_layers = encoder(h0, return_all_layers=True)
+                        z_mid_val = all_layers[self.mid_layer_idx].float()
+                    else:
+                        z_val = encoder(h0)
+                        z_mid_val = None
+                    z_val = z_val.float()
+                t_valid = min(z_val.size(-1), max(1, math.ceil(valid_s / samples_per_frame)))
                 with torch.amp.autocast("cuda", enabled=False):
                     logits = self.head(z_val.transpose(1, 2).contiguous())
-                pred_batch = logits.argmax(dim=-1).cpu().tolist()
-                t_total = z_val.size(-1)
-                for (_, valid_s, ref_text), pred_ids in zip(chunk, pred_batch):
-                    t_valid = min(t_total, max(1, math.ceil(valid_s / samples_per_frame)))
-                    hyp = _ctc_greedy_decode(pred_ids[:t_valid], self.id2ch)
-                    if hyp.strip():
-                        nonempty_count += 1
-                    total_char_edits += _char_edit_distance(ref_text, hyp)
-                    total_ref_chars += len(ref_text)
+                    mid_logits = (
+                        self.mid_head(z_mid_val.transpose(1, 2).contiguous())
+                        if (want_mid and self.mid_head is not None and z_mid_val is not None)
+                        else None
+                    )
+                pred_ids = logits.argmax(dim=-1)[0, :t_valid].cpu().tolist()
+                hyp = _ctc_greedy_decode(pred_ids, self.id2ch)
+                if hyp.strip():
+                    nonempty_count += 1
+                total_char_edits += _char_edit_distance(ref_text, hyp)
+                total_ref_chars += len(ref_text)
+                if mid_logits is not None:
+                    mid_pred_ids = mid_logits.argmax(dim=-1)[0, :t_valid].cpu().tolist()
+                    mid_hyp = _ctc_greedy_decode(mid_pred_ids, self.id2ch)
+                    if mid_hyp.strip():
+                        mid_nonempty_count += 1
+                    mid_char_edits += _char_edit_distance(ref_text, mid_hyp)
         finally:
             self.head.train(was_head_train)
-        return {
+            if self.mid_head is not None:
+                self.mid_head.train(was_mid_train)
+        metrics = {
             "probe/val_cer": float(total_char_edits) / max(1, total_ref_chars),
             "probe/val_nonempty_frac": float(nonempty_count) / max(1, len(self.val_items)),
         }
+        if want_mid:
+            metrics["probe/mid_val_cer"] = float(mid_char_edits) / max(1, total_ref_chars)
+            metrics["probe/mid_val_nonempty_frac"] = (
+                float(mid_nonempty_count) / max(1, len(self.val_items))
+            )
+        return metrics
 
 
 def save_checkpoint(
@@ -702,7 +820,7 @@ def _reduce_metric_totals(
         dist.all_reduce(sum_values)
         dist.all_reduce(count_values)
     return {
-        key: (value / count).item()
+        key: (value / count.clamp_min(1.0)).item()
         for key, value, count in zip(keys, sum_values, count_values)
     }
 
@@ -1112,6 +1230,9 @@ def main() -> None:
     if is_dist and online_probe is not None:
         for _p in online_probe.head.parameters():
             dist.broadcast(_p.data, src=0)
+        if online_probe.mid_head is not None:
+            for _p in online_probe.mid_head.parameters():
+                dist.broadcast(_p.data, src=0)
 
     completed_steps = max(
         0, step - saved_diagnostic_counters.get("amp_skipped_updates_total", 0)
@@ -1152,6 +1273,19 @@ def main() -> None:
             disc = torch.nn.parallel.DistributedDataParallel(
                 disc, device_ids=[local_rank], output_device=local_rank
             )
+
+    captured_mid: list[torch.Tensor] = []
+    if online_probe is not None and online_probe.mid_layer_idx is not None:
+        def _capture_mid_hook(
+            _mod: torch.nn.Module, _inp: Any, out: torch.Tensor
+        ) -> None:
+            if torch.is_grad_enabled():
+                t = out.mean(dim=0) if out.dim() == 4 else out
+                captured_mid[:] = [t.detach()]
+
+        _unwrap(model.encoder).layers[online_probe.mid_layer_idx].register_forward_hook(
+            _capture_mid_hook
+        )
 
     # Training loop
     model.train()
@@ -1390,6 +1524,11 @@ def main() -> None:
                     z_cat = model.encoder(h0_cat, frame_mask=enc_frame_mask)  # (V*B, D, T')
                 else:
                     z_cat = model.encoder(h0_cat)                             # (V*B, D, T')
+                z_mid_a = (
+                    captured_mid.pop()[:B].transpose(1, 2).contiguous()
+                    if captured_mid
+                    else None
+                )
                 p_cat = model.projector(z_cat)                                # (V*B, P, T')
 
                 l_jepa = _global_local_jepa_loss(
@@ -1594,6 +1733,7 @@ def main() -> None:
             total_loss = total_loss + reported_loss
 
             probe_ctc_loss: torch.Tensor | None = None
+            probe_mid_ctc_loss: torch.Tensor | None = None
             if online_probe is not None and "orig_samples" in batch:
                 probe_ctc_loss = online_probe.backward_microbatch(
                     z_a,
@@ -1601,7 +1741,9 @@ def main() -> None:
                     seg_samples=_seg_samples,
                     samples_per_frame=samples_per_frame,
                     grad_accum=grad_accum,
+                    z_mid=z_mid_a,
                 )
+                probe_mid_ctc_loss = online_probe.last_mid_loss
 
             # JEPA collapse detector on z — cheap, run every microbatch. z is
             # what the decoder and downstream probes consume, so monitor it
@@ -1654,6 +1796,8 @@ def main() -> None:
             }
             if probe_ctc_loss is not None:
                 mb_step_stats["probe/online_ctc_loss"] = probe_ctc_loss
+            if probe_mid_ctc_loss is not None:
+                mb_step_stats["probe/mid_online_ctc_loss"] = probe_mid_ctc_loss
             if disc is not None:
                 mb_step_stats["l_adv"] = l_adv.detach()
                 mb_step_stats["l_fm"] = l_fm.detach()
@@ -1730,53 +1874,46 @@ def main() -> None:
             [module_grad_norms[n] for n in ("frontend", "encoder", "projector")]
         ).square().sum().sqrt()
         finite_grad = parameters_have_finite_grads(model.parameters())
-        if not bool(finite_grad.item()):
+        is_finite_grad = bool(finite_grad.item())
+        if not is_finite_grad:
             nonfinite_grad_total += 1
         decoder_grad_norm = module_grad_norms["decoder"]
         if optimizer_dec is not None:
             repr_clip_applied = bool(
-                grad_clip and grad_clip > 0 and repr_grad_norm.item() > grad_clip
+                is_finite_grad and grad_clip and grad_clip > 0 and repr_grad_norm.item() > grad_clip
             )
             dec_clip_applied = bool(
-                dec_grad_clip and dec_grad_clip > 0 and decoder_grad_norm.item() > dec_grad_clip
+                is_finite_grad and dec_grad_clip and dec_grad_clip > 0 and decoder_grad_norm.item() > dec_grad_clip
             )
             clip_applied = repr_clip_applied or dec_clip_applied
         else:
             repr_clip_applied = bool(
-                grad_clip and grad_clip > 0 and total_grad_norm.item() > grad_clip
+                is_finite_grad and grad_clip and grad_clip > 0 and total_grad_norm.item() > grad_clip
             )
             dec_clip_applied = repr_clip_applied
             clip_applied = repr_clip_applied
-        accum_sums["decoder_grad_norm"] = (
-            accum_sums.get("decoder_grad_norm", torch.zeros((), device=device))
-            + decoder_grad_norm.detach()
-        )
-        accum_counts["decoder_grad_norm"] = (
-            accum_counts.get("decoder_grad_norm", 0) + 1
-        )
-        previous_grad_max = interval_maxes.get("decoder_grad_norm_max")
-        interval_maxes["decoder_grad_norm_max"] = (
-            decoder_grad_norm.detach()
-            if previous_grad_max is None
-            else torch.maximum(previous_grad_max, decoder_grad_norm.detach())
-        )
+
+        # Only accumulate finite pre-clip grad norms so skipped FP16 GradScaler
+        # overflow checks never inject Inf/NaN dots into grad-norm charts
+        # (overflows remain tracked in nonfinite_grad_total / skipped_update_fraction).
+        def _record_grad_norm(sum_key: str, max_key: str, norm_tensor: torch.Tensor) -> None:
+            accum_sums.setdefault(sum_key, torch.zeros((), device=device))
+            accum_counts.setdefault(sum_key, 0)
+            interval_maxes.setdefault(max_key, torch.zeros((), device=device))
+            if is_finite_grad and bool(torch.isfinite(norm_tensor).item()):
+                val = norm_tensor.detach()
+                accum_sums[sum_key] = accum_sums[sum_key] + val
+                accum_counts[sum_key] += 1
+                interval_maxes[max_key] = torch.maximum(interval_maxes[max_key], val)
+
+        _record_grad_norm("decoder_grad_norm", "decoder_grad_norm_max", decoder_grad_norm)
         for module_name, norm in module_grad_norms.items():
             key = f"optim/{module_name}_grad_norm_preclip"
-            accum_sums[key] = accum_sums.get(key, torch.zeros((), device=device)) + norm.detach()
-            accum_counts[key] = accum_counts.get(key, 0) + 1
-            max_key = f"{key}_max"
-            previous = interval_maxes.get(max_key)
-            interval_maxes[max_key] = norm.detach() if previous is None else torch.maximum(previous, norm.detach())
-        accum_sums["optim/total_grad_norm_preclip"] = (
-            accum_sums.get("optim/total_grad_norm_preclip", torch.zeros((), device=device))
-            + total_grad_norm.detach()
-        )
-        accum_counts["optim/total_grad_norm_preclip"] = accum_counts.get("optim/total_grad_norm_preclip", 0) + 1
-        previous_total_max = interval_maxes.get("optim/total_grad_norm_preclip_max")
-        interval_maxes["optim/total_grad_norm_preclip_max"] = (
-            total_grad_norm.detach()
-            if previous_total_max is None
-            else torch.maximum(previous_total_max, total_grad_norm.detach())
+            _record_grad_norm(key, f"{key}_max", norm)
+        _record_grad_norm(
+            "optim/total_grad_norm_preclip",
+            "optim/total_grad_norm_preclip_max",
+            total_grad_norm,
         )
         for key, value in {
             "optim/clip_fraction": float(clip_applied),
@@ -1909,15 +2046,16 @@ def main() -> None:
 
         if step % log_interval == 0:
             if is_dist and online_probe is not None:
-                has_ctc = torch.tensor(
-                    [1 if "probe/online_ctc_loss" in accum_sums else 0],
-                    device=device,
-                    dtype=torch.int64,
-                )
-                dist.all_reduce(has_ctc, op=dist.ReduceOp.MAX)
-                if int(has_ctc.item()) > 0 and "probe/online_ctc_loss" not in accum_sums:
-                    accum_sums["probe/online_ctc_loss"] = torch.zeros((), device=device)
-                    accum_counts["probe/online_ctc_loss"] = 0
+                for _probe_key in ("probe/online_ctc_loss", "probe/mid_online_ctc_loss"):
+                    has_ctc = torch.tensor(
+                        [1 if _probe_key in accum_sums else 0],
+                        device=device,
+                        dtype=torch.int64,
+                    )
+                    dist.all_reduce(has_ctc, op=dist.ReduceOp.MAX)
+                    if int(has_ctc.item()) > 0 and _probe_key not in accum_sums:
+                        accum_sums[_probe_key] = torch.zeros((), device=device)
+                        accum_counts[_probe_key] = 0
             log_stats = _reduce_metric_totals(
                 accum_sums,
                 accum_counts,

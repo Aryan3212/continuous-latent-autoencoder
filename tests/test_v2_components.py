@@ -21,10 +21,14 @@ def test_colab_10k_v2_config_builds_and_runs_exact_50hz_forward_backward() -> No
     assert cfg.loss.stft.complex_weight == 0.0
     assert cfg.loss.visreg.temp_diff_weight == 0.5
     assert cfg.loss.visreg.temp_diff_lag == 5
+    assert cfg.optim.lr == 3.0e-4
+    assert cfg.optim.betas == [0.9, 0.98]
+    assert cfg.optim.grad_clip == 2.0
     assert cfg.optim.weight_decay == 1.0e-4
     assert cfg.data.repeat_short_clips is True
     assert cfg.loss.visreg.global_views_only is True
     assert cfg.train.online_probe.enabled is True
+    assert cfg.train.online_probe.lr == 5.0e-4
 
     model = Autoencoder(cfg.model)
     stft_loss = MultiResSTFTLoss(cfg.loss.stft)
@@ -184,7 +188,9 @@ def test_online_ctc_probe_detaches_encoder_gradients() -> None:
     id2ch = ["<blank>", " ", "ক", "খ", "আ"]
     ch2id = {c: i for i, c in enumerate(id2ch) if i > 0}
     head = torch.nn.Sequential(torch.nn.LayerNorm(16), torch.nn.Linear(16, len(id2ch)))
-    opt = torch.optim.AdamW(head.parameters(), lr=1.0e-3)
+    opt = torch.optim.AdamW(head.parameters(), lr=5.0e-4)
+    mid_head = torch.nn.Sequential(torch.nn.LayerNorm(16), torch.nn.Linear(16, len(id2ch)))
+    mid_opt = torch.optim.AdamW(mid_head.parameters(), lr=5.0e-4)
     probe = _OnlineCTCProbe(
         id2ch=id2ch,
         ch2id=ch2id,
@@ -192,9 +198,13 @@ def test_online_ctc_probe_detaches_encoder_gradients() -> None:
         opt=opt,
         device=torch.device("cpu"),
         val_items=[],
+        mid_layer_idx=1,
+        mid_head=mid_head,
+        mid_opt=mid_opt,
     )
 
     z_a = torch.randn(2, 16, 20, requires_grad=True)
+    z_mid = torch.randn(2, 16, 20, requires_grad=True)
     batch = {
         "orig_samples": [4800, 9600],  # <= seg_samples=6400 only for item 0
         "meta": [{"text": "কখ আ"}, {"text": "কখ আ"}],
@@ -205,14 +215,72 @@ def test_online_ctc_probe_detaches_encoder_gradients() -> None:
         seg_samples=6400,
         samples_per_frame=320,
         grad_accum=1,
+        z_mid=z_mid,
     )
     assert loss is not None and torch.isfinite(loss)
+    assert probe.last_mid_loss is not None and torch.isfinite(probe.last_mid_loss)
     assert z_a.grad is None
+    assert z_mid.grad is None
     assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in head.parameters())
+    assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in mid_head.parameters())
     probe.step(distributed=False)
+
+    # Backward-compatible load_state_dict when older checkpoint lacks mid_head.
+    legacy_state = {"head": head.state_dict(), "optimizer": opt.state_dict(), "id2ch": id2ch}
+    probe.load_state_dict(legacy_state)
 
     assert _ctc_greedy_decode([0, 2, 2, 0, 3, 0, 1, 4, 4], id2ch) == "কখ আ"
     assert _char_edit_distance("কখ আ", "ক আ") == 1
+
+
+def test_online_ctc_probe_evaluates_unpadded_variable_length_clips_and_mid_layer() -> None:
+    cfg = load_config("configs/colab_10k_v2.yaml")
+    cfg.model.encoder.n_layers = 4
+    cfg.model.encoder.d_model = 64
+    cfg.model.encoder.num_heads = 2
+    cfg.model.encoder.feedforward_dim = 128
+    model = Autoencoder(cfg.model)
+    id2ch = ["<blank>", " ", "ক", "খ", "আ"]
+    ch2id = {c: i for i, c in enumerate(id2ch) if i > 0}
+    head = torch.nn.Sequential(torch.nn.LayerNorm(64), torch.nn.Linear(64, len(id2ch)))
+    mid_head = torch.nn.Sequential(torch.nn.LayerNorm(64), torch.nn.Linear(64, len(id2ch)))
+    probe = _OnlineCTCProbe(
+        id2ch=id2ch,
+        ch2id=ch2id,
+        head=head,
+        opt=torch.optim.AdamW(head.parameters(), lr=5.0e-4),
+        device=torch.device("cpu"),
+        val_items=[
+            (torch.randn(16000), 16000, "কখ"),
+            (torch.randn(24000), 24000, "আ ক"),
+        ],
+        mid_layer_idx=1,
+        mid_head=mid_head,
+        mid_opt=torch.optim.AdamW(mid_head.parameters(), lr=5.0e-4),
+    )
+    metrics = probe.evaluate(
+        frontend=model.frontend,
+        encoder=model.encoder,
+        samples_per_frame=320,
+        amp_dtype=torch.float32,
+        use_amp=False,
+    )
+    assert set(metrics.keys()) == {
+        "probe/val_cer",
+        "probe/val_nonempty_frac",
+        "probe/mid_val_cer",
+        "probe/mid_val_nonempty_frac",
+    }
+    assert all(0.0 <= v <= 10.0 for v in metrics.values())
+
+
+def test_linear_projector_override_has_no_batchnorm() -> None:
+    cfg = load_config("configs/colab_10k_v2.yaml")
+    cfg.model.projector.n_hidden_layers = 0
+    model = Autoencoder(cfg.model)
+    assert not any(isinstance(m, torch.nn.BatchNorm1d) for m in model.projector.modules())
+    p = model.projector(torch.randn(2, 384, 15))
+    assert p.shape == (2, 64, 15)
 
 
 def test_hf_checkpoint_naming_is_non_overwriting_and_sortable() -> None:

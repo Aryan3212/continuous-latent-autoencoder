@@ -23,7 +23,7 @@ run:
   wandb:
     enabled: true
     project: "continuous-latent-ae"
-    name: "v2_1-50hz-vocos-visreg-10k-bengaliai"
+    name: "v2_2-50hz-vocos-visreg-bengaliai"
 
 data:
   sample_rate: 16000
@@ -160,11 +160,11 @@ loss:
     enabled: false
 
 optim:
-  lr: 5.0e-4
-  betas: [0.9, 0.999]
+  lr: 3.0e-4                      # Calmer Conformer peak LR prevents step 2k-6k oscillation
+  betas: [0.9, 0.98]              # Faster second-moment tracking for Conformer attention
   eps: 1.0e-8
   weight_decay: 1.0e-4            # Light encoder weight decay preserves high-rank phonetic latents
-  grad_clip: 5.0                  # Above normal v2.1 recon_weight=1.0 grad norm so projector isn't rescaled
+  grad_clip: 2.0                  # Catches spikes without clipping normal ~0.5-1.2 encoder grads
   separate_decoder_optim: true
   decoder_lr: 5.0e-4
   decoder_weight_decay: 1.0e-4
@@ -185,7 +185,7 @@ train:
   val_batches: 10
   online_probe:
     enabled: true
-    lr: 1.0e-3
+    lr: 5.0e-4
     weight_decay: 1.0e-5
     val_samples: 128
     max_vocab_rows: 50000

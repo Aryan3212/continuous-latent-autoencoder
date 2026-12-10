@@ -90,11 +90,15 @@ to avoid temporal smoothing).
 `optim.separate_decoder_optim: true` gives `decoder` its own AdamW optimizer
 (zero weight decay on `decoder.head`), cosine schedule, atomic FP16
 `GradScaler` backoff, and gradient clip (`decoder_grad_clip`) independent of
-`(frontend, encoder, projector)`. `train.online_probe.enabled: true` attaches a
-detached in-loop linear CTC probe (`z_a.detach()`) trained on uncropped batch
-items (`orig_samples <= segment_samples`) and logs `probe/online_ctc_loss`,
-`probe/val_cer`, and `probe/val_nonempty_frac` without sending gradients into
-the encoder. `run.hf_auto_publish: true` uploads non-overwriting step- and UTC-timestamp-tagged
+`(frontend, encoder, projector)`. `train.online_probe.enabled: true` attaches
+detached in-loop linear CTC probes on both the final latent (`z_a.detach()`)
+and middle encoder layer (`n_layers // 2`, when `n_layers >= 4` and mHC is off),
+trained on uncropped batch items (`orig_samples <= segment_samples`) and
+evaluated on exact unpadded held-out clips (`probe/val_cer`, `probe/mid_val_cer`,
+`probe/online_ctc_loss`, `probe/mid_online_ctc_loss`) without sending gradients
+into the encoder. Non-finite FP16 `GradScaler` overflow checks are excluded
+from pre-clip grad-norm averages/maxes while remaining tracked in
+`optim/nonfinite_grad_total` and `amp/skipped_update_fraction`. `run.hf_auto_publish: true` uploads non-overwriting step- and UTC-timestamp-tagged
 checkpoints to `<config_stem>/<run_id>/<config_stem>-<run_id>-step-<N>-<UTC>.pt`
 (alongside `config.yaml` and `README.md`) on Hugging Face Hub in one atomic commit
 via a non-blocking background worker without reloading the checkpoint into RAM;
