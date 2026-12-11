@@ -325,6 +325,12 @@ same name.
   predefined trial identities and scores in a compressed NPZ artifact.
 - `eval/eval_asr_attn.py` — fixed-budget 2-layer Transformer-decoder ASR probe;
   it accepts the shared adapters and is the content metric for low-rate CLAE.
+- `eval/eval_asr_baselines.py` / `kaggle_eval_v2.ipynb` — frozen-feature CTC
+  ASR comparison (Linear + 2-layer BiLSTM) on CUDA GPUs using `soundfile`
+  decoding; `kaggle_eval_v2.ipynb` pre-decodes 3,400 unseen Bengali.AI Speech
+  clips once in parallel into RAM and evaluates public HF checkpoints
+  (`v1`, `v2.1`, `v2.3`, `v2.4` L8 + L4) against `mel_80`, `wavlm`, and
+  `v2_random` alongside held-out MR-STFT/STOI/ESTOI/PESQ with zero secrets.
   CLAE and external adapters both use versioned, resumable per-utterance frame
   caches; checkpoint/config/adapter settings and source-audio identities are
   validated before reuse. CLAE cache identity hashes the fully resolved config,

@@ -130,12 +130,13 @@ def _load_rows(manifest: str, *, text_key: str, max_utt_seconds: float, max_samp
 
 
 def _load_wav(path: str) -> torch.Tensor:
-    wav, sr = torchaudio.load(path)
-    if wav.size(0) > 1:
-        wav = wav.mean(dim=0, keepdim=True)
+    import soundfile as sf
+
+    data, sr = sf.read(path, dtype="float32", always_2d=True)
+    wav = torch.from_numpy(data).mean(dim=1)  # (S,)
     if int(sr) != TARGET_SR:
-        wav = torchaudio.transforms.Resample(int(sr), TARGET_SR)(wav)
-    return wav.squeeze(0)  # (S,)
+        wav = torchaudio.functional.resample(wav, int(sr), TARGET_SR)
+    return wav
 
 
 def _extract_split(

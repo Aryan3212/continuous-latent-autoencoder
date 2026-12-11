@@ -2,6 +2,11 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-11 — Standalone Kaggle offline Bengali ASR & recon eval notebook (`kaggle_eval_v2.ipynb`)
+
+- Added `kaggle_eval_v2.ipynb`: zero-secrets Kaggle GPU evaluation notebook that pre-decodes 3,400 unseen Bengali.AI Speech `val` clips once in parallel (avoiding repeated FUSE reads), fetches public checkpoints from `aryan3212/clae-checkpoints` and `aryan3212/clae-bengali-encoder`, and runs matched 3,000-step Linear + 2-layer BiLSTM CTC ASR probes (L8 + L4) plus held-out MR-STFT/STOI/ESTOI/PESQ against `mel_80`, `microsoft/wavlm-base-plus`, and `v2_random`.
+- Updated `eval/eval_asr_baselines.py` `_load_wav` to decode via `soundfile` + `torchaudio.functional.resample` instead of `torchaudio.load` (preventing `torchcodec` failures on `torchaudio >= 2.9`).
+
 ## 2026-12-11 — v2.4 masked-position-only JEPA (`loss.jepa.masked_only`) & lightweight RoPE `LatentPredictor`
 
 - **Masked-only JEPA & predictor head (`schema.py`, `models/predictor.py`, `models/autoencoder.py`, `train.py`):**
