@@ -99,11 +99,29 @@ class AugCfg(_Base):
 
 
 class FrontendCfg(_Base):
+    frontend_type: Literal["conv", "logmel"] = "conv"
     channels: list[PositiveInt]
     kernels: list[PositiveInt]
     strides: list[PositiveInt]
     groups: int = Field(1, ge=1)
     exact_padding: bool = False
+    # Log-Mel frontend parameters (used when frontend_type == "logmel").
+    sample_rate: PositiveInt = 16000
+    n_mels: PositiveInt = 80
+    mel_n_fft: PositiveInt = 512
+    mel_win_length: PositiveInt = 400
+    mel_hop_length: PositiveInt = 80
+    mel_fmin: float = 0.0
+    mel_fmax: float | None = None
+    mel_eps: float = Field(1.0e-5, gt=0.0)
+    mel_cmvn: bool = False
+
+    @property
+    def total_stride(self) -> int:
+        conv_stride = math.prod(self.strides)
+        if self.frontend_type == "logmel":
+            return int(self.mel_hop_length) * conv_stride
+        return conv_stride
 
     @model_validator(mode="after")
     def validate_stack(self) -> "FrontendCfg":
@@ -111,6 +129,8 @@ class FrontendCfg(_Base):
             len(self.channels) == len(self.kernels) == len(self.strides)
         ):
             raise ValueError("channels, kernels, and strides must have the same non-zero length")
+        if self.frontend_type == "logmel" and self.mel_win_length > self.mel_n_fft:
+            raise ValueError("mel_win_length must be <= mel_n_fft")
         return self
 
 
@@ -263,6 +283,7 @@ class SIGRegCfg(_Base):
     num_slices: int = Field(1024, ge=1)
     t_max: float = 5.0
     n_points: int = Field(17, ge=3)
+    global_views_only: bool = False
 
     @model_validator(mode="after")
     def validate_points(self) -> "SIGRegCfg":

@@ -2,6 +2,14 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-11 — v3 True GLaS-JEPA (`configs/v3_glasjepa_50hz.yaml`) & FP32 80-bin `LogMelFrontend`
+
+- **FP32 80-bin Log-Mel 50 Hz frontend (`schema.py`, `models/frontend_conv.py`, `models/autoencoder.py`, `train.py`, eval loaders):**
+  - Added `FrontendCfg.frontend_type: "logmel"` (`LogMelFrontend` + `build_frontend()` + `FrontendCfg.total_stride`): computes FP32 80-bin Log-Mel (`25 ms` win, `5 ms` hop → 200 Hz, exact `ceil(L / hop)` framing, fixed scaling preserving loudness when `mel_cmvn: false`) followed by a 2-stage exact-padded stride-2×2 Conv1d subsampler (`total_stride = 320` → exact 50 Hz). Wired across `Autoencoder`, `train.py`, `eval/eval_recon.py`, `eval/repr_bench.py`, `eval/common.py`, `scripts/reconstruct_audio.py`, and `kaggle_eval_v2.ipynb`.
+- **Exact GLaS-JEPA SIGReg & config (`schema.py`, `train.py`, `configs/v3_glasjepa_50hz.yaml`, `kaggle_train_v2.ipynb`, `tests/test_v2_components.py`):**
+  - Added `SIGRegCfg.global_views_only` (default `false`) so Full Marginal SIGReg regularizes only unmasked target tokens (`p_cat[:g]`) when `true`.
+  - Added `configs/v3_glasjepa_50hz.yaml`: 80-bin Log-Mel 50 Hz frontend, 8-layer LayerNorm Conformer (`cnn_module_kernel=31`), shared token-wise linear `384 → 128` projector (no separate predictor), 5.0s crops (`250` frames, `1` clean global + `1` 50%-masked `160–280 ms` local view), masked-only stop-grad JEPA (`weight=1.0`) + `SIGReg` (`weight=0.01`, `num_slices=256`, `global_views_only=true`), and clean global-0 Vocos reconstruction (`recon_weight=0.0` base, `0.25` for unified codec).
+
 ## 2026-12-11 — Standalone Kaggle offline Bengali ASR & recon eval notebook (`kaggle_eval_v2.ipynb`)
 
 - Added `kaggle_eval_v2.ipynb`: zero-secrets Kaggle GPU evaluation notebook that pre-decodes 3,400 unseen Bengali.AI Speech `val` clips once in parallel (avoiding repeated FUSE reads), fetches public checkpoints from `aryan3212/clae-checkpoints` and `aryan3212/clae-bengali-encoder`, and runs matched 3,000-step Linear + 2-layer BiLSTM CTC ASR probes (L8 + L4) plus held-out MR-STFT/STOI/ESTOI/PESQ against `mel_80`, `microsoft/wavlm-base-plus`, and `v2_random`.

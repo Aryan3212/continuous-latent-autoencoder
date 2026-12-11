@@ -350,7 +350,7 @@ def _our_encoder_embedder(
     """
     from config import load_config  # noqa: F401  (ensures repo import path works)
     from models.encoder import Encoder
-    from models.frontend_conv import ConvFrontend
+    from models.frontend_conv import build_frontend
     from schema import Config
 
     ckpt_path = _resolve_our_ckpt(ckpt)
@@ -391,11 +391,11 @@ def _our_encoder_embedder(
         # Keep the random control stable without modifying the caller's RNG.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(random_seed)
-            frontend = ConvFrontend(cfg.model.frontend)
+            frontend = build_frontend(cfg.model.frontend)
             encoder = Encoder(frontend.out_channels, cfg.model.encoder)
         print(f"[{name}] deterministic random baseline seed={random_seed}", flush=True)
     else:
-        frontend = ConvFrontend(cfg.model.frontend)
+        frontend = build_frontend(cfg.model.frontend)
         encoder = Encoder(frontend.out_channels, cfg.model.encoder)
     model = torch.nn.ModuleDict({"frontend": frontend, "encoder": encoder})
 
@@ -412,7 +412,7 @@ def _our_encoder_embedder(
 
     sr = int(cfg.data.sample_rate)
     seg_samples = int(round(cfg.data.segment_seconds * sr))
-    stride_product = int(np.prod(cfg.model.frontend.strides))
+    stride_product = int(cfg.model.frontend.total_stride)
     # BatchNorm/SE legacy checkpoints expect fixed segment-length windows; v2
     # LayerNorm/no-SE checkpoints can encode utterances up to 2x segment length
     # cleanly without chunking seams, while very long clips (> 2 * seg_samples)

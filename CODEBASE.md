@@ -18,10 +18,17 @@ Gaussianisation, with an optional spectrogram-domain GAN.
 `models/autoencoder.py` owns the checkpointed components and preserves their
 top-level state-dict prefixes:
 
-- `frontend` — `ConvFrontend`, `(B, 1, T) → (B, C, T')`; strided Conv1d,
-  GroupNorm, and GELU. Its stride product is samples per encoder frame.
-  `exact_padding: true` uses centered `ceil(L / stride)` padding with zero
-  frame-grid drift (e.g., 50 Hz stride product 320 → exact 150 frames per 3.0s).
+- `frontend` — built via `build_frontend()` in `models/frontend_conv.py`,
+  `(B, 1, T) → (B, C, T')`:
+  - `frontend_type: conv` (`ConvFrontend`): raw-waveform strided Conv1d,
+    GroupNorm, and GELU; `exact_padding: true` uses centered `ceil(L / stride)`
+    padding with zero frame-grid drift.
+  - `frontend_type: logmel` (`LogMelFrontend`, v3 GLaS-JEPA): FP32 80-bin
+    Log-Mel (`25 ms` win, `5 ms` hop → 200 Hz, fixed scaling preserving loudness
+    for Vocos when `mel_cmvn: false`) + exact-padded strided Conv1d subsampler
+    (`mel_hop_length * prod(strides) = total_stride`, e.g., `80 * 4 = 320` →
+    exact 50 Hz).
+  `FrontendCfg.total_stride` gives exact samples per encoder frame for both.
 - `encoder` — `Encoder`, `(B, C, T') → (B, D, T')`; macaron FFNs, rotary
   attention, and convolution. `encoder_type` selects Conformer or FastConformer;
   FastConformer adds squeeze-excitation to the convolution branch.

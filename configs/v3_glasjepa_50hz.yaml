@@ -1,0 +1,183 @@
+# v3 True GLaS-JEPA (arXiv:2609.37798) + Optional Vocos Polar iSTFT Continuous Codec (50 Hz).
+#
+# Key upgrades over v2.3 / v2.4:
+#   - Fixed FP32 80-bin Log-Mel frontend (25 ms win, 5 ms hop -> 200 Hz) + 2-stage
+#     exact-padded stride-2x2 Conv1d subsampler -> exact 50 Hz (320 samples/frame).
+#     Starts with clean formants on step 0 instead of wasting steps learning filterbanks,
+#     while preserving relative utterance loudness (mel_cmvn: false) for Vocos decoding.
+#   - 8-layer LayerNorm Conformer (d_model=384, cnn_module_kernel=31 = 620 ms word-level
+#     receptive field, learnable [MASK] token, zero BatchNorm, zero mHC).
+#   - True GLaS-JEPA dual-path objective: NO separate Transformer predictor; shared encoder +
+#     shared token-wise linear projector (384 -> 128) on clean full view (stop-grad target)
+#     and 50% span-masked local view (160-280 ms, centered on 200 ms), masked-only MSE +
+#     lightweight Full Marginal SIGReg (lambda=0.01) strictly on unmasked target tokens.
+#   - 5.0 s crops (250 frames @ 50 Hz, 2 views = 1 global + 1 local) for full Bengali sentence
+#     context, 1.67x more unique speech/step, and ~3x more uncropped clips for online CTC probe.
+#   - Set loss.recon_weight=0.0 for pure GLaS-JEPA (Slot 1) or 0.25 for unified Vocos codec (Slot 2).
+
+run:
+  seed: 42
+  amp: true
+  amp_dtype: fp16
+  out_dir: "runs"
+  hf_repo_id: null
+  hf_private: false
+  hf_auto_publish: true
+  wandb:
+    enabled: true
+    project: "continuous-latent-ae"
+    name: "v3-glasjepa-50hz"
+
+data:
+  sample_rate: 16000
+  segment_seconds: 5.0            # 250 frames @ 50 Hz (full Bengali sentence context)
+  backend: files
+  train_manifest: "data/manifests/train.jsonl"
+  val_manifest: "data/manifests/val.jsonl"
+  num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+  repeat_short_clips: true
+
+aug:
+  clean_first_global_view: true
+  waveform_aug_global:
+    enabled: false                # Exact GLaS-JEPA: clean unmasked full-view target
+  waveform_aug_local:
+    enabled: false                # No destructive lowpass/clip smearing Bengali consonants
+  waveform_aug_local_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  frontend_frame_global_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  frontend_frame_local_mask:
+    enabled: true
+    ratio: 0.50                   # Exact GLaS-JEPA 50% span masking
+    min_span_frames: 8            # 160 ms at 50 Hz
+    max_span_frames: 14           # 280 ms at 50 Hz (centered on 200 ms / 10 frames)
+  decoder_input_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  decoder_input_noise:
+    enabled: false
+    std: 0.0
+
+model:
+  frontend:
+    frontend_type: logmel
+    sample_rate: 16000
+    n_mels: 80
+    mel_n_fft: 512
+    mel_win_length: 400           # 25 ms @ 16 kHz
+    mel_hop_length: 80            # 5 ms @ 16 kHz (200 Hz -> stride 4 = exact 50 Hz)
+    mel_eps: 1.0e-5
+    mel_cmvn: false               # Fixed log-mel scaling preserves loudness for Vocos decoder
+    channels: [256, 512]
+    kernels: [5, 5]
+    strides: [2, 2]               # 80 * 4 = 320 samples/frame -> exact 50 Hz (250 frames/5s)
+    groups: 4
+    exact_padding: true
+  encoder:
+    encoder_type: conformer
+    d_model: 384
+    n_layers: 8
+    num_heads: 6                  # head_dim = 64
+    feedforward_dim: 1536
+    dropout: 0.1
+    cnn_module_kernel: 31         # 620 ms local phonetic context (exact GLaS-JEPA kernel)
+    conv_norm: layernorm
+    use_se: false
+    use_mask_token: true
+    mhc:
+      enabled: false
+  decoder:
+    decoder_type: transformer_istft
+    d_model: 384
+    n_layers: 4
+    num_heads: 6
+    feedforward_dim: 1536
+    convnext_layers: 2
+    convnext_kernel: 7
+    dropout: 0.0
+    istft_n_fft: 640
+    istft_hop_length: 160
+    istft_win_length: 640
+    istft_head: polar
+  projector:
+    hidden_dim: 512
+    output_dim: 128               # Exact GLaS-JEPA 128-D token-wise linear loss space
+    n_hidden_layers: 0            # Pure linear projection (zero BatchNorm)
+  predictor:
+    enabled: false                # Exact GLaS-JEPA: no separate predictor (encoder does all prediction)
+
+loss:
+  recon_type: stft
+  recon_views: global             # Decode clean global-0 only (never pollute masked local views)
+  recon_weight: 0.0               # 0.0 for pure GLaS-JEPA; override to 0.25 for unified Vocos codec
+  wav_l1_weight: 0.0
+  recon_log_start_step: 10
+  reg_type: sigreg
+  stft:
+    fft_sizes: [256, 512, 1024, 2048]
+    hop_ratio: 0.25
+    win_ratio: 1.0
+    center: true
+    window: hann
+    logmag_eps: 1.0e-3
+    sc_weight: 0.5
+    mag_weight: 1.0
+    logmag_weight: 1.0
+    complex_weight: 0.0
+  jepa:
+    weight: 1.0
+    num_globals: 1                # 1 clean full view + 1 masked local view (2 views -> 2x speech/step)
+    num_locals: 1
+    stop_grad_target: true
+    masked_only: true
+  sigreg:
+    weight: 0.01                  # Exact GLaS-JEPA lambda=0.01 Full Marginal SIGReg
+    num_slices: 256               # 2x P=128 fresh random slices/step (~280 MB on T4, unbiased)
+    t_max: 5.0
+    n_points: 17
+    global_views_only: true       # Regularize unmasked target tokens only (exact GLaS-JEPA)
+  adv:
+    enabled: false
+
+optim:
+  lr: 3.0e-4
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  weight_decay: 1.0e-3            # Matches GLaS-JEPA weight decay
+  grad_clip: 4.0
+  separate_decoder_optim: true
+  decoder_lr: 5.0e-4
+  decoder_weight_decay: 1.0e-4
+  decoder_grad_clip: 2.0
+  scheduler:
+    warmup_steps: 2000
+    total_steps: 25000
+    min_lr_ratio: 0.05
+
+train:
+  batch_size: 32                  # 32/gpu x 2 GPUs = 64 utts x 5.0s = 320 unique audio-sec/step
+  grad_accum_steps: 1
+  max_steps: 25000                # ~6h overnight on Kaggle T4 x2 (~2,222 audio-hours seen)
+  log_interval_steps: 50
+  eval_interval_steps: 5000
+  save_interval_steps: 2500       # HF Hub backup every ~35 min
+  probe_interval_steps: 500
+  val_batches: 10
+  online_probe:
+    enabled: true
+    lr: 1.0e-3
+    weight_decay: 1.0e-5
+    val_samples: 128
+    max_vocab_rows: 50000

@@ -6,7 +6,7 @@ import torch.nn as nn
 
 from models.decoder_generator import build_decoder
 from models.encoder import Encoder
-from models.frontend_conv import ConvFrontend
+from models.frontend_conv import build_frontend
 from models.predictor import LatentPredictor
 from models.projector import Projector
 from schema import ModelCfg
@@ -17,7 +17,7 @@ class Autoencoder(nn.Module):
 
     def __init__(self, cfg: ModelCfg):
         super().__init__()
-        self.frontend = ConvFrontend(cfg.frontend)
+        self.frontend = build_frontend(cfg.frontend)
         self.encoder = Encoder(self.frontend.out_channels, cfg.encoder)
         self.projector = Projector(cfg.encoder.d_model, cfg.projector)
         self.predictor: LatentPredictor | None = (
@@ -28,5 +28,5 @@ class Autoencoder(nn.Module):
         self.decoder = build_decoder(
             cfg.encoder.d_model,
             cfg.decoder,
-            samples_per_frame=math.prod(cfg.frontend.strides),
+            samples_per_frame=cfg.frontend.total_stride,
         )

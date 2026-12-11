@@ -33,7 +33,7 @@ if str(_REPO_ROOT) not in sys.path:
 from losses import MultiResSTFTLoss
 from models.decoder_generator import build_decoder
 from models.encoder import Encoder
-from models.frontend_conv import ConvFrontend
+from models.frontend_conv import build_frontend
 from config import load_config
 
 
@@ -85,12 +85,12 @@ def load_model(cfg, ckpt_path: str, device: torch.device) -> torch.nn.ModuleDict
     Only the reconstruction path (wav -> z -> wav_hat) is kept; the projector /
     discriminator keys in the checkpoint (loss-space only) are dropped.
     """
-    frontend = ConvFrontend(cfg.model.frontend)
+    frontend = build_frontend(cfg.model.frontend)
     encoder = Encoder(frontend.out_channels, cfg.model.encoder)
     decoder = build_decoder(
         cfg.model.encoder.d_model,
         cfg.model.decoder,
-        samples_per_frame=math.prod(cfg.model.frontend.strides),
+        samples_per_frame=cfg.model.frontend.total_stride,
     )
     model = torch.nn.ModuleDict(
         {"frontend": frontend, "encoder": encoder, "decoder": decoder}

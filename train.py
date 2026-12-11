@@ -1140,7 +1140,7 @@ def main() -> None:
 
     # Frontend stride product gives samples-per-output-frame. Used to convert
     # frame-level chunk masks (local-view recipe) into waveform sample masks.
-    samples_per_frame = math.prod(mcfg.frontend.strides)
+    samples_per_frame = mcfg.frontend.total_stride
     # Pre-compute exact output frame count via one dummy frontend forward —
     # this is what we hand to make_span_masks so the local-view mask
     # aligns 1:1 with the encoder grid.
@@ -1324,6 +1324,7 @@ def main() -> None:
     num_locals = jcfg.num_locals
     num_views = num_globals + num_locals
     reg_w = cfg.loss.sigreg.weight if reg_type == "sigreg" else cfg.loss.visreg.weight
+    sigreg_global_only = cfg.loss.sigreg.global_views_only
     visreg_mode = cfg.loss.visreg.mode
     visreg_utt_w = cfg.loss.visreg.utt_weight
     visreg_temp_diff_w = cfg.loss.visreg.temp_diff_weight
@@ -1581,13 +1582,14 @@ def main() -> None:
 
                 # ---- Gaussianisation loss (on projector output) ---------------
                 D_lat = p_cat.size(1)
-                sig_input = p_cat.permute(2, 0, 1)                # (T', V*B, P)
-                sig_flat = sig_input.reshape(-1, D_lat)           # (T'*V*B, P)
                 if reg_type == "sigreg":
+                    p_sig_src = p_cat[:g] if sigreg_global_only else p_cat
+                    sig_flat = p_sig_src.permute(2, 0, 1).reshape(-1, D_lat)
                     sig_global = _gather_with_grad(sig_flat, world_size, rank)
                     l_reg = reg(sig_global, step=step)
                     reg_stats = {"l_sig": l_reg.detach()}
                 elif visreg_mode == "per_timestep":
+                    sig_flat = p_cat.permute(2, 0, 1).reshape(-1, D_lat)
                     # Test each (view, timestep) independently across the B_global
                     # utterances so positional/within-clip variance cannot satisfy
                     # VISReg without inter-utterance diversity (LeWM / LeJEPA style).
@@ -1633,6 +1635,7 @@ def main() -> None:
                         reg_stats["visreg/temp_diff_loss"] = l_reg_diff.detach()
                         reg_stats["l_vis"] = l_reg.detach()
                 else:  # legacy pooled visreg (N=1, B=T'*V*B_global)
+                    sig_flat = p_cat.permute(2, 0, 1).reshape(-1, D_lat)
                     sig_global = _gather_with_grad(sig_flat, world_size, rank)
                     l_reg, visreg_stats = reg.forward_with_terms(sig_global.unsqueeze(0))
                     reg_stats = {"l_vis": l_reg.detach(), **visreg_stats}

@@ -341,6 +341,58 @@ def test_masked_only_jepa_with_latent_predictor_and_stop_grad() -> None:
     assert p_l_sym.grad[:, :, 5:10].abs().sum() > 0.0
 
 
+def test_v3_glasjepa_logmel_config_exact_50hz_and_sigreg() -> None:
+    from models.sigreg import SIGReg
+
+    cfg = load_config("configs/v3_glasjepa_50hz.yaml")
+    assert cfg.model.frontend.frontend_type == "logmel"
+    assert cfg.model.frontend.total_stride == 320
+    assert cfg.model.predictor.enabled is False
+    assert cfg.model.projector.output_dim == 128
+    assert cfg.model.projector.n_hidden_layers == 0
+    assert cfg.loss.jepa.masked_only is True
+    assert cfg.loss.jepa.stop_grad_target is True
+    assert cfg.loss.sigreg.global_views_only is True
+
+    model = Autoencoder(cfg.model)
+    assert model.predictor is None
+    assert not any(isinstance(m, torch.nn.BatchNorm1d) for m in model.modules())
+
+    # 5.0 s @ 16 kHz -> exact 250 frames @ 50 Hz; 3.0 s -> exact 150 frames
+    wav5 = torch.randn(2, 1, 80000)
+    h5 = model.frontend(wav5)
+    assert h5.shape == (2, 512, 250)
+    wav3 = torch.randn(2, 1, 48000)
+    h3 = model.frontend(wav3)
+    assert h3.shape == (2, 512, 150)
+
+    mask = torch.zeros(2, 150)
+    mask[:, 20:50] = 1.0
+    z_g = model.encoder(h3)
+    z_l = model.encoder(h3, frame_mask=mask)
+    p_g = model.projector(z_g)
+    p_l = model.projector(z_l)
+    assert p_g.shape == (2, 128, 150)
+
+    l_jepa = _global_local_jepa_loss(
+        torch.cat((p_g, p_l), dim=0),
+        num_globals=1,
+        num_locals=1,
+        stop_grad_target=True,
+        masked_only=True,
+        local_mask=mask,
+    )
+    sigreg = SIGReg(cfg.loss.sigreg)
+    l_sig = sigreg(p_g.permute(2, 0, 1).reshape(-1, 128), step=1)
+    x_hat = model.decoder(z_g, target_len=wav3.size(-1))
+    assert x_hat.shape == wav3.shape
+    loss = l_jepa + cfg.loss.sigreg.weight * l_sig + 0.25 * (x_hat - wav3).abs().mean()
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.frontend.parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.encoder.parameters())
+
+
 def test_hf_checkpoint_naming_is_non_overwriting_and_sortable() -> None:
     from scripts.housekeeping import (
         _checkpoint_sort_key,

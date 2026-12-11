@@ -26,7 +26,7 @@ from eval.recon_metrics import (
 from losses import MultiResSTFTLoss
 from models.decoder_generator import build_decoder
 from models.encoder import Encoder
-from models.frontend_conv import ConvFrontend
+from models.frontend_conv import build_frontend
 
 
 def _item_id(index: int, meta: dict[str, Any]) -> str:
@@ -63,12 +63,12 @@ def main() -> None:
     if seg <= 0:
         ap.error("--segment_seconds must be positive")
 
-    frontend = ConvFrontend(cfg.model.frontend)
+    frontend = build_frontend(cfg.model.frontend)
     encoder = Encoder(frontend.out_channels, cfg.model.encoder)
     decoder = build_decoder(
         cfg.model.encoder.d_model,
         cfg.model.decoder,
-        samples_per_frame=math.prod(cfg.model.frontend.strides),
+        samples_per_frame=cfg.model.frontend.total_stride,
     )
     model = torch.nn.ModuleDict(
         {"frontend": frontend, "encoder": encoder, "decoder": decoder}

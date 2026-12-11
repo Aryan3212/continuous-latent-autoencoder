@@ -51,7 +51,7 @@ def greedy_decode_ctc(
 
 from data_loading import AudioDataset, DatasetConfig, collate_fixed
 from models.encoder import Encoder
-from models.frontend_conv import ConvFrontend
+from models.frontend_conv import build_frontend
 from config import apply_overrides, load_config
 from schema import Config
 
@@ -60,7 +60,7 @@ from schema import Config
 class LoadedModel:
     cfg: Config
     device: torch.device
-    frontend: ConvFrontend
+    frontend: torch.nn.Module
     encoder: Encoder
     checkpoint_step: int | None = None
 
@@ -69,7 +69,7 @@ def load_frozen_encoder(config_path: str, ckpt_path: str, overrides: List[str]) 
     cfg = apply_overrides(load_config(config_path), overrides)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    frontend = ConvFrontend(cfg.model.frontend)
+    frontend = build_frontend(cfg.model.frontend)
     encoder = Encoder(frontend.out_channels, cfg.model.encoder)
     model = torch.nn.ModuleDict({"frontend": frontend, "encoder": encoder}).to(device)
 
