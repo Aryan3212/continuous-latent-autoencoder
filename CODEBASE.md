@@ -28,8 +28,14 @@ top-level state-dict prefixes:
   `conv_norm` selects `batchnorm` (legacy v1), `layernorm` (per-frame, v2), or
   `groupnorm`; `use_mask_token: true` replaces masked frames with a learnable
   `mask_token` parameter before the Conformer stack.
-- `projector` — `Projector`, `(B, D, T') → (B, P, T')`; per-frame MLP and
-  BatchNorm for JEPA/Gaussianisation. The decoder and probes consume `z`.
+- `projector` — `Projector`, `(B, D, T') → (B, P, T')`; per-frame MLP (or pure
+  linear projection when `n_hidden_layers: 0`) for JEPA/Gaussianisation. The
+  decoder and probes consume `z`.
+- `predictor` *(optional, `model.predictor.enabled: true`)* — `LatentPredictor`
+  (`models/predictor.py`), `(B, D, T') → (B, P, T')`; lightweight Pre-LN RoPE
+  Transformer predictor mapping masked local encoder latents to target
+  projection space (used with `loss.jepa.masked_only: true` to compute JEPA
+  MSE strictly on masked frames without distorting `z`).
 - `decoder` — built via `build_decoder()` in `models/decoder_generator.py`:
   `decoder_type: conv_film` (`WaveformDecoder`, legacy v1 interpolation +
   FiLM residual blocks) or `decoder_type: transformer_istft`

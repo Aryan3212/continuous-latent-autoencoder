@@ -8,7 +8,12 @@ from losses import MultiResSTFTLoss
 from models.autoencoder import Autoencoder
 from models.visreg import VISReg
 from schema import VISRegCfg
-from train import _OnlineCTCProbe, _char_edit_distance, _ctc_greedy_decode
+from train import (
+    _OnlineCTCProbe,
+    _char_edit_distance,
+    _ctc_greedy_decode,
+    _global_local_jepa_loss,
+)
 
 
 def test_colab_10k_v2_config_builds_and_runs_exact_50hz_forward_backward() -> None:
@@ -281,6 +286,59 @@ def test_linear_projector_override_has_no_batchnorm() -> None:
     assert not any(isinstance(m, torch.nn.BatchNorm1d) for m in model.projector.modules())
     p = model.projector(torch.randn(2, 384, 15))
     assert p.shape == (2, 64, 15)
+
+
+def test_masked_only_jepa_with_latent_predictor_and_stop_grad() -> None:
+    cfg = load_config("configs/colab_10k_v2.yaml")
+    cfg.model.projector.n_hidden_layers = 0
+    cfg.model.predictor.enabled = True
+    model = Autoencoder(cfg.model)
+    assert model.predictor is not None
+    assert not any(isinstance(m, torch.nn.BatchNorm1d) for m in model.predictor.modules())
+
+    B, G, L, D, T = 2, 2, 2, 384, 20
+    z_g = torch.randn(G * B, D, T, requires_grad=True)
+    z_l = torch.randn(L * B, D, T, requires_grad=True)
+    p_g = model.projector(z_g)
+    p_l = model.predictor(z_l)
+    assert p_g.shape == (G * B, 64, T)
+    assert p_l.shape == (L * B, 64, T)
+
+    mask = torch.zeros(L * B, T)
+    mask[:, 5:10] = 1.0
+
+    # Stop-grad masked-only: global target receives zero grad; unmasked local frames receive zero grad directly.
+    p_g_leaf = p_g.detach().requires_grad_(True)
+    p_l_leaf = p_l.detach().requires_grad_(True)
+    loss_sg = _global_local_jepa_loss(
+        torch.cat((p_g_leaf, p_l_leaf), dim=0),
+        num_globals=G,
+        num_locals=L,
+        stop_grad_target=True,
+        masked_only=True,
+        local_mask=mask,
+    )
+    loss_sg.backward()
+    assert torch.allclose(p_g_leaf.grad, torch.zeros_like(p_g_leaf.grad))
+    assert torch.allclose(p_l_leaf.grad[:, :, :5], torch.zeros_like(p_l_leaf.grad[:, :, :5]))
+    assert torch.allclose(p_l_leaf.grad[:, :, 10:], torch.zeros_like(p_l_leaf.grad[:, :, 10:]))
+    assert p_l_leaf.grad[:, :, 5:10].abs().sum() > 0.0
+
+    # Symmetric masked-only (stop_grad=False): both globals and masked locals receive gradients strictly on masked positions.
+    p_g_sym = p_g.detach().requires_grad_(True)
+    p_l_sym = p_l.detach().requires_grad_(True)
+    loss_sym = _global_local_jepa_loss(
+        torch.cat((p_g_sym, p_l_sym), dim=0),
+        num_globals=G,
+        num_locals=L,
+        stop_grad_target=False,
+        masked_only=True,
+        local_mask=mask,
+    )
+    loss_sym.backward()
+    assert p_g_sym.grad[:, :, 5:10].abs().sum() > 0.0
+    assert torch.allclose(p_g_sym.grad[:, :, :5], torch.zeros_like(p_g_sym.grad[:, :, :5]))
+    assert p_l_sym.grad[:, :, 5:10].abs().sum() > 0.0
 
 
 def test_hf_checkpoint_naming_is_non_overwriting_and_sortable() -> None:

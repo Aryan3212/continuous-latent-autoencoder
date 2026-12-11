@@ -2,6 +2,14 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-11 — v2.4 masked-position-only JEPA (`loss.jepa.masked_only`) & lightweight RoPE `LatentPredictor`
+
+- **Masked-only JEPA & predictor head (`schema.py`, `models/predictor.py`, `models/autoencoder.py`, `train.py`):**
+  - Added `loss.jepa.masked_only` (default `false` for backward compatibility): when `true`, `_global_local_jepa_loss` computes MSE strictly on masked local positions (`local_mask == 1`) instead of averaging across unmasked frames and globals, supporting both `stop_grad_target: true` and `false`.
+  - Added optional `LatentPredictor` (`models/predictor.py`, `model.predictor.enabled: true`): a lightweight 2-layer Pre-LN RoPE Transformer (`d_model=256, num_heads=4, ff=1024`, ~1.7M params, zero BatchNorm) mapping masked local encoder outputs `z_l` into target projection space `P` while `projector` maps clean global views `z_g` for VISReg + target centers; fully wired into DDP, `repr_params`, and grad-norm/update logging.
+- **Notebook & tests (`kaggle_train_v2.ipynb`, `tests/test_v2_components.py`):**
+  - Added v2.4 pure masked-JEPA (`recon=0`) and joint masked-JEPA + Vocos (`recon=0.25`) override presets plus `metrics.jsonl` persistence in `/kaggle/working/eval_outputs/{RUN_ID}/` in Cell 7; added unit tests verifying masked-only gradient routing and zero-BatchNorm `LatentPredictor`.
+
 ## 2026-12-10 — v2.2 cleanups: unpadded + middle-layer online CTC probe, NaN-free grad-norm logging, calmer Conformer optimizer, and 5k ablation knobs
 
 - **Online CTC probe & telemetry cleanup (`train.py`):**

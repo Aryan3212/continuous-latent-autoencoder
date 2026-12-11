@@ -713,17 +713,25 @@ def _global_local_jepa_loss(
     num_globals: int,
     num_locals: int,
     stop_grad_target: bool = False,
+    masked_only: bool = False,
+    local_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Simplified JEPA loss: uniform MSE on all frames.
+    """JEPA loss: either legacy uniform all-frame MSE or masked-position-only MSE.
 
-    Asymmetric global/local recipe (DINO/LeJEPA-style):
+    Asymmetric global/local recipe (DINO/LeJEPA/GLaS-JEPA style):
       - The per-frame center is computed from globals only (anchor).
-      - All local frames are pulled toward this center uniformly.
-      - When ``stop_grad_target=False`` (default), gradients flow through
-        globals as in LeJEPA (zero stop-gradient heuristic).
+      - When ``masked_only=False`` (default), all global and local frames are
+        pulled toward this center uniformly.
+      - When ``masked_only=True`` and ``local_mask`` is provided, MSE is
+        computed strictly on the masked local frames (``local_mask == 1``),
+        eliminating unmasked-frame averaging and focusing JEPA on masked
+        phonetic prediction.
+      - When ``stop_grad_target=False``, gradients flow through globals as in
+        LeJEPA; when ``True``, ``center`` is detached.
 
     p_cat: (V*B, P, T'), V = num_globals + num_locals.
            First num_globals*B rows are globals, rest are locals.
+    local_mask: optional (L*B, T') float/bool tensor with 1 on masked local frames.
     """
     G = int(num_globals)
     L = int(num_locals)
@@ -738,6 +746,13 @@ def _global_local_jepa_loss(
     center = p_g.mean(dim=0, keepdim=True)
     if stop_grad_target:
         center = center.detach()
+
+    if masked_only and local_mask is not None:
+        mask_f = local_mask.to(device=p.device, dtype=torch.float32).view(L, B, 1, T)
+        mask_count = mask_f.sum()
+        if float(mask_count.item()) > 0.0:
+            return ((p_l - center).pow(2) * mask_f).sum() / (mask_count * D)
+        return (p_l - center).pow(2).mean()
 
     l_global = (p_g - center).pow(2).mean()
     l_jepa = (p_l - center).pow(2).mean()
@@ -1079,9 +1094,12 @@ def main() -> None:
     model.to(device)
 
     # One-time trainable-parameter breakdown (replaces scripts/get_param_count.py).
+    repr_module_names = ("frontend", "encoder", "projector") + (
+        ("predictor",) if model.predictor is not None else ()
+    )
     _block_params = {
         name: sum(p.numel() for p in getattr(model, name).parameters() if p.requires_grad)
-        for name in ("frontend", "encoder", "projector", "decoder", reg_type)
+        for name in (*repr_module_names, "decoder", reg_type)
     }
     if is_main:
         print("[train] trainable parameters:")
@@ -1134,11 +1152,11 @@ def main() -> None:
     # Optim
     ocfg = cfg.optim
     if ocfg.separate_decoder_optim:
-        repr_params = (
-            list(model.frontend.parameters())
-            + list(model.encoder.parameters())
-            + list(model.projector.parameters())
-        )
+        repr_params = [
+            p
+            for _name in repr_module_names
+            for p in getattr(model, _name).parameters()
+        ]
         dec_params = list(model.decoder.parameters())
         dec_head_params = [
             p for n, p in model.decoder.named_parameters() if n.startswith("head.")
@@ -1264,7 +1282,7 @@ def main() -> None:
     # stay valid. (If MHC ever leaves encoder params unused in a forward, add
     # find_unused_parameters=True there.)
     if is_dist:
-        for _name in ("frontend", "encoder", "projector", "decoder"):
+        for _name in (*repr_module_names, "decoder"):
             module = getattr(model, _name)
             setattr(model, _name, torch.nn.parallel.DistributedDataParallel(
                 module, device_ids=[local_rank], output_device=local_rank
@@ -1301,6 +1319,7 @@ def main() -> None:
     jcfg = cfg.loss.jepa
     jepa_w = jcfg.weight
     jepa_stop_grad = jcfg.stop_grad_target
+    jepa_masked_only = jcfg.masked_only
     num_globals = jcfg.num_globals
     num_locals = jcfg.num_locals
     num_views = num_globals + num_locals
@@ -1476,6 +1495,7 @@ def main() -> None:
                 t_frames = h0_cat.size(-1)
                 use_mask_token = cfg.model.encoder.use_mask_token
                 enc_frame_mask: torch.Tensor | None = None
+                local_masks: torch.Tensor | None = None
                 if (
                     frontend_global_mask_cfg.enabled
                     or frontend_mask_cfg.enabled
@@ -1529,13 +1549,34 @@ def main() -> None:
                     if captured_mid
                     else None
                 )
-                p_cat = model.projector(z_cat)                                # (V*B, P, T')
+                if model.predictor is not None:
+                    p_g_cat = model.projector(z_cat[:g])                      # (G*B, P, T')
+                    p_l_cat = model.predictor(z_cat[g:])                      # (L*B, P, T')
+                    p_cat = torch.cat((p_g_cat, p_l_cat), dim=0)              # (V*B, P, T')
+                else:
+                    p_cat = model.projector(z_cat)                            # (V*B, P, T')
+
+                jepa_local_mask: torch.Tensor | None = None
+                if jepa_masked_only:
+                    if local_masks is not None and wave_masks is not None:
+                        wm = wave_masks[..., :t_frames].to(device=device, dtype=torch.float32)
+                        jepa_local_mask = torch.maximum(
+                            local_masks.to(device=device, dtype=torch.float32), wm
+                        )
+                    elif local_masks is not None:
+                        jepa_local_mask = local_masks.to(device=device, dtype=torch.float32)
+                    elif wave_masks is not None:
+                        jepa_local_mask = wave_masks[..., :t_frames].to(
+                            device=device, dtype=torch.float32
+                        )
 
                 l_jepa = _global_local_jepa_loss(
                     p_cat,
                     num_globals=num_globals,
                     num_locals=num_locals,
                     stop_grad_target=jepa_stop_grad,
+                    masked_only=jepa_masked_only,
+                    local_mask=jepa_local_mask,
                 )
 
                 # ---- Gaussianisation loss (on projector output) ---------------
@@ -1863,7 +1904,7 @@ def main() -> None:
             scaler.unscale_(optimizer_dec)
         tracked_modules = {
             name: _unwrap(getattr(model, name))
-            for name in ("frontend", "encoder", "projector", "decoder")
+            for name in (*repr_module_names, "decoder")
         }
         module_grad_norms = {
             name: module_grad_norm(module)
@@ -1871,7 +1912,7 @@ def main() -> None:
         }
         total_grad_norm = torch.stack(list(module_grad_norms.values())).square().sum().sqrt()
         repr_grad_norm = torch.stack(
-            [module_grad_norms[n] for n in ("frontend", "encoder", "projector")]
+            [module_grad_norms[n] for n in repr_module_names]
         ).square().sum().sqrt()
         finite_grad = parameters_have_finite_grads(model.parameters())
         is_finite_grad = bool(finite_grad.item())

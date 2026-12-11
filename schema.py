@@ -200,11 +200,27 @@ class ProjectorCfg(_Base):
     n_hidden_layers: int = 2
 
 
+class PredictorCfg(_Base):
+    enabled: bool = False
+    d_model: int = Field(256, ge=1)
+    n_layers: int = Field(2, ge=1)
+    num_heads: int = Field(4, ge=1)
+    feedforward_dim: int = Field(1024, ge=1)
+    dropout: float = Field(0.0, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def validate_attention(self) -> "PredictorCfg":
+        if self.d_model % (2 * self.num_heads):
+            raise ValueError("predictor d_model must be divisible by 2 * num_heads")
+        return self
+
+
 class ModelCfg(_Base):
     frontend: FrontendCfg
     encoder: EncoderCfg = Field(default_factory=EncoderCfg)
     decoder: DecoderCfg = Field(default_factory=DecoderCfg)
     projector: ProjectorCfg = Field(default_factory=ProjectorCfg)
+    predictor: PredictorCfg = Field(default_factory=PredictorCfg)
 
 
 class STFTCfg(_Base):
@@ -239,6 +255,7 @@ class JEPACfg(_Base):
     num_globals: int = Field(2, ge=1)
     num_locals: int = Field(4, ge=1)
     stop_grad_target: bool = False
+    masked_only: bool = False
 
 
 class SIGRegCfg(_Base):
