@@ -2,6 +2,11 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-12 — Add v3 checkpoints to `kaggle_eval_v2.ipynb` and v3.1 low-SIGReg presets
+
+- Updated `kaggle_eval_v2.ipynb` to evaluate `v3-glasjepa-joint-25k` (`step-025000`), `v3-glasjepa-repr-25k` (`step-002500` pre-whitening sweet spot and `step-025000`), and `v2_3-linproj-mask-10k` alongside `mel_80` and `wavlm`, including L4 Linear/BiLSTM CER & WER and held-out MR-STFT/STOI/PESQ.
+- Updated `kaggle_train_v2.ipynb` Cell 6 with v3.1 low-SIGReg (`loss.sigreg.weight=0.0002`) override presets matching GLaS-JEPA's `sum-MSE` to `SIGReg` gradient ratio.
+
 ## 2026-12-11 — v3 True GLaS-JEPA (`configs/v3_glasjepa_50hz.yaml`) & FP32 80-bin `LogMelFrontend`
 
 - **FP32 80-bin Log-Mel 50 Hz frontend (`schema.py`, `models/frontend_conv.py`, `models/autoencoder.py`, `train.py`, eval loaders):**
