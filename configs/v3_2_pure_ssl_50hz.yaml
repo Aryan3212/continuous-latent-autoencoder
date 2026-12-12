@@ -1,0 +1,190 @@
+# v3.2 Pure Continuous SSL (50 Hz) — Full Marginal Dynamic VISReg vs Exact-Ratio GLaS-JEPA SIGReg.
+#
+# Fixes all three v3.1 pure-SSL bottlenecks while remaining 100% teacher-free,
+# codebook-free, flow-matching-free, and continuous-latent:
+#   1. Full Marginal VISReg (mode: pooled, global_views_only: true, N = 16,000 >> D = 128)
+#      fixes v3.1 per_timestep's B=64 < D=128 rank blindness (and aligns with GLaS-JEPA Fig. 3).
+#   2. Full Marginal 60 ms Dynamic VISReg (temp_diff_weight: 1.0, lag: 3 frames = 60 ms):
+#      Var(p_t)=1 and Var(p_{t+60ms}-p_t)=1 <=> rho(60ms)=0.5 across all 128 dims,
+#      mathematically penalizing BOTH white-noise collapse (rho=0) and low-pass collapse (rho->1).
+#   3. Per-utterance Log-Mel CMVN (mel_cmvn: true) removes microphone/volume shortcuts,
+#      tighter 80-200 ms (4-10 frames, 50% ratio) [MASK] spans keep early coarticulation sharp,
+#      and calmer lr=1.5e-4 matches GLaS-JEPA optimization stability.
+#
+# Slot 1 (default): Full Marginal + 60 ms Dynamic VISReg (weight=2.0, temp_diff=1.0, lag=3).
+# Slot 2 (override loss.reg_type=sigreg): Exact GLaS-JEPA gradient-matched SIGReg (weight=0.0008).
+
+run:
+  seed: 42
+  amp: true
+  amp_dtype: fp16
+  out_dir: "runs"
+  hf_repo_id: null
+  hf_private: false
+  hf_auto_publish: true
+  wandb:
+    enabled: true
+    project: "continuous-latent-ae"
+    name: "v3_2-fullmarg-dynvisreg-10k"
+
+data:
+  sample_rate: 16000
+  segment_seconds: 5.0            # 250 frames @ 50 Hz (full Bengali sentence context)
+  backend: files
+  train_manifest: "data/manifests/train.jsonl"
+  val_manifest: "data/manifests/val.jsonl"
+  num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+  repeat_short_clips: true
+
+aug:
+  clean_first_global_view: true
+  waveform_aug_global:
+    enabled: false
+  waveform_aug_local:
+    enabled: false
+  waveform_aug_local_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  frontend_frame_global_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  frontend_frame_local_mask:
+    enabled: true
+    ratio: 0.50                   # 50% masked frames
+    min_span_frames: 4            # 80 ms at 50 Hz (coarticulation-friendly early on)
+    max_span_frames: 10           # 200 ms at 50 Hz (exact GLaS-JEPA upper span)
+  decoder_input_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  decoder_input_noise:
+    enabled: false
+    std: 0.0
+
+model:
+  frontend:
+    frontend_type: logmel
+    sample_rate: 16000
+    n_mels: 80
+    mel_n_fft: 512
+    mel_win_length: 400           # 25 ms @ 16 kHz
+    mel_hop_length: 80            # 5 ms @ 16 kHz (200 Hz -> stride 4 = exact 50 Hz)
+    mel_eps: 1.0e-5
+    mel_cmvn: true                # Strip static microphone/volume EQ shortcut in Stage-1 SSL
+    channels: [256, 512]
+    kernels: [5, 5]
+    strides: [2, 2]               # 80 * 4 = 320 samples/frame -> exact 50 Hz
+    groups: 4
+    exact_padding: true
+  encoder:
+    encoder_type: conformer
+    d_model: 384
+    n_layers: 8
+    num_heads: 6
+    feedforward_dim: 1536
+    dropout: 0.1
+    cnn_module_kernel: 31         # 620 ms local phonetic context
+    conv_norm: layernorm
+    use_se: false
+    use_mask_token: true
+    mhc:
+      enabled: false
+  decoder:
+    decoder_type: transformer_istft
+    d_model: 384
+    n_layers: 4
+    num_heads: 6
+    feedforward_dim: 1536
+    convnext_layers: 2
+    convnext_kernel: 7
+    dropout: 0.0
+    istft_n_fft: 640
+    istft_hop_length: 160
+    istft_win_length: 640
+    istft_head: polar
+  projector:
+    hidden_dim: 512
+    output_dim: 128               # 128-D token-wise linear loss space (zero BatchNorm)
+    n_hidden_layers: 0
+  predictor:
+    enabled: false                # No separate predictor (encoder learns all prediction)
+
+loss:
+  recon_type: stft
+  recon_views: global
+  recon_weight: 0.0               # Pure Stage-1 SSL (Stage-2 frozen-encoder Vocos + MPD GAN later)
+  wav_l1_weight: 0.0
+  recon_log_start_step: 10
+  reg_type: visreg                # Slot 1: Full Marginal Dynamic VISReg; Slot 2: override to sigreg
+  stft:
+    fft_sizes: [256, 512, 1024, 2048]
+    hop_ratio: 0.25
+    win_ratio: 1.0
+    center: true
+    window: hann
+    logmag_eps: 1.0e-3
+    sc_weight: 0.5
+    mag_weight: 1.0
+    logmag_weight: 1.0
+    complex_weight: 0.0
+  jepa:
+    weight: 1.0
+    num_globals: 1
+    num_locals: 1
+    stop_grad_target: true
+    masked_only: true
+  visreg:
+    weight: 2.0                   # ~1:1 gradient parity with masked JEPA (8x stronger than timid v3.1)
+    num_projections: 256
+    mode: pooled                  # Full Marginal p(z): N = 16,000 >> D = 128 (zero rank blindness)
+    global_views_only: true       # Regularize clean target tokens only
+    utt_weight: 0.0
+    temp_diff_weight: 1.0         # Full Marginal 60 ms dynamic VISReg -> enforces rho(60ms) = 0.5
+    temp_diff_lag: 3              # 3 frames @ 50 Hz = 60 ms (Bengali consonant transition scale)
+  sigreg:
+    weight: 0.0008                # Exact GLaS-JEPA Goldilocks ratio for |M|=8,000, mean-over-D MSE
+    num_slices: 256
+    t_max: 5.0
+    n_points: 17
+    global_views_only: true
+  adv:
+    enabled: false
+
+optim:
+  lr: 1.5e-4                      # Calmer Conformer peak LR (closer to GLaS-JEPA 1e-4)
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  weight_decay: 1.0e-3
+  grad_clip: 4.0
+  separate_decoder_optim: true
+  decoder_lr: 5.0e-4
+  decoder_weight_decay: 1.0e-4
+  decoder_grad_clip: 2.0
+  scheduler:
+    warmup_steps: 1000
+    total_steps: 10000
+    min_lr_ratio: 0.05
+
+train:
+  batch_size: 32                  # 32/gpu x 2 GPUs = 64 utts x 5.0s = 320 s/step
+  grad_accum_steps: 1
+  max_steps: 10000                # ~2.2h on Kaggle T4 x2
+  log_interval_steps: 50
+  eval_interval_steps: 5000
+  save_interval_steps: 2500
+  probe_interval_steps: 500
+  val_batches: 10
+  online_probe:
+    enabled: true
+    lr: 1.0e-3
+    weight_decay: 1.0e-5
+    val_samples: 128
+    max_vocab_rows: 50000

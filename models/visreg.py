@@ -34,19 +34,19 @@ class VISReg(nn.Module):
     def __init__(self, cfg: VISRegCfg):
         super().__init__()
         self.K = cfg.num_projections
-        self._cached_B = -1
-        self._cached_target = None
+        self._target_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
 
     def _get_target(self, B: int, device, dtype) -> torch.Tensor:
-        if self._cached_B != B:
+        key = (int(B), device)
+        target = self._target_cache.get(key)
+        if target is None:
             q = torch.linspace(1, B, B, device=device, dtype=torch.float32) / (B + 1)
             target = torch.erfinv(2 * q - 1).mul_(math.sqrt(2))
             if B >= 2:
                 # Match target RMS to 1.0 to remove finite-batch (B=32/64) quantile truncation bias against z_norm's unit empirical RMS.
                 target = target / target.square().mean().sqrt().clamp_min(1.0e-6)
-            self._cached_target = target
-            self._cached_B = B
-        return self._cached_target.to(device=device, dtype=dtype)
+            self._target_cache[key] = target
+        return target.to(dtype=dtype)
 
     def terms(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Run statistics, random projections, sorting, and quantile matching in FP32

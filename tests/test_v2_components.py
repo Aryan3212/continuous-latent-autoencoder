@@ -422,3 +422,47 @@ def test_hf_checkpoint_naming_is_non_overwriting_and_sortable() -> None:
     assert f1 != f2 != f3
     candidates = [f"{p1}/{f1}", f"{p2}/{f2}", f"{p3}/{f3}", f"{p1}/last.pt"]
     assert max(candidates, key=_checkpoint_sort_key) == f"{p3}/{f3}"
+
+
+def test_v3_2_pure_ssl_config_and_full_marginal_dynamic_visreg() -> None:
+    from train import _lag_autocorr
+
+    cfg = load_config("configs/v3_2_pure_ssl_50hz.yaml")
+    assert cfg.model.frontend.frontend_type == "logmel"
+    assert cfg.model.frontend.mel_cmvn is True
+    assert cfg.loss.recon_weight == 0.0
+    assert cfg.loss.reg_type == "visreg"
+    assert cfg.loss.visreg.mode == "pooled"
+    assert cfg.loss.visreg.global_views_only is True
+    assert cfg.loss.visreg.weight == 2.0
+    assert cfg.loss.visreg.temp_diff_weight == 1.0
+    assert cfg.loss.visreg.temp_diff_lag == 3
+    assert cfg.loss.sigreg.weight == 0.0008
+
+    torch.manual_seed(0)
+    reg = VISReg(cfg.loss.visreg)
+    # Pooled Full Marginal frame + 60 ms dynamic VISReg should penalize both white noise (rho=0)
+    # and slow low-pass collapse (rho->1) relative to an AR(1) phonetic signal with rho(lag=3)=0.5.
+    B, T, D, lag = 8, 60, 32, cfg.loss.visreg.temp_diff_lag
+    white = torch.randn(B, T, D)
+    lowpass = torch.randn(B, 1, D).expand(B, T, D) + 0.05 * torch.randn(B, T, D)
+    alpha = 0.5 ** (1.0 / lag)
+    ar_steps = [torch.randn(B, D)]
+    for _ in range(T - 1):
+        ar_steps.append(alpha * ar_steps[-1] + ((1.0 - alpha**2) ** 0.5) * torch.randn(B, D))
+    ar_sig = torch.stack(ar_steps, dim=1)
+
+    def _pooled_dyn_loss(x: torch.Tensor) -> float:
+        lf = reg(x.reshape(1, -1, D))
+        ld = reg((x[:, lag:, :] - x[:, :-lag, :]).reshape(1, -1, D))
+        return float((lf + ld).item())
+
+    l_ar = _pooled_dyn_loss(ar_sig)
+    l_white = _pooled_dyn_loss(white)
+    l_low = _pooled_dyn_loss(lowpass)
+    assert l_ar < l_white and l_ar < l_low
+    assert len(reg._target_cache) == 2
+
+    assert abs(_lag_autocorr(white, lag=3)) < 0.15
+    assert _lag_autocorr(lowpass, lag=3) > 0.9
+    assert 0.35 < _lag_autocorr(ar_sig, lag=3) < 0.65

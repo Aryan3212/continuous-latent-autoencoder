@@ -2,6 +2,15 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-12 — v3.2 Pure Continuous SSL: Full Marginal Dynamic VISReg, lag-3 diagnostics, and Goldilocks SIGReg
+
+- **Full Marginal VISReg + 60 ms Dynamic VISReg (`models/visreg.py`, `train.py`):**
+  - Unified `pooled` (`Full Marginal`, `N = B_global * V * T' >> P`) and `per_timestep` VISReg in `train.py` so `pooled` now honors `global_views_only`, `utt_weight`, and `temp_diff_weight` / `temp_diff_lag` (fixing `B=64 < D=128` rank blindness in `per_timestep` while penalizing both white-noise `rho=0` and low-pass `rho->1` collapse via `Var(p_t)=1` + `Var(p_{t+60ms}-p_t)=1 <=> rho(60ms)=0.5`).
+  - Replaced single-size `_cached_B` cache in `VISReg._get_target` with a per-`(B, device)` cache so alternating frame (`16,000`) and temporal-difference (`15,808`) populations avoid recomputing `erfinv` every step.
+  - Added detached empirical 60 ms (`lag=3`) Pearson autocorrelation diagnostics (`latent/z/lag3_corr`, `projector/p/lag3_corr`) to training logs.
+- **v3.2 Pure SSL config & Kaggle notebook (`configs/v3_2_pure_ssl_50hz.yaml`, `kaggle_train_v2.ipynb`, `tests/test_v2_components.py`):**
+  - Added `configs/v3_2_pure_ssl_50hz.yaml` (`mel_cmvn: true`, 50% `80–200 ms` `[MASK]` spans, `lr=1.5e-4`, default Full Marginal Dynamic VISReg `weight=2.0, temp_diff=1.0, lag=3`, and pre-tuned Goldilocks `SIGReg` `weight=0.0008` selectable via `loss.reg_type=sigreg`), updated `kaggle_train_v2.ipynb` Cell 5/6 defaults, and added unit tests.
+
 ## 2026-12-12 — Add v3 checkpoints to `kaggle_eval_v2.ipynb` and v3.1 low-SIGReg presets
 
 - Updated `kaggle_eval_v2.ipynb` to evaluate `v3-glasjepa-joint-25k` (`step-025000`), `v3-glasjepa-repr-25k` (`step-002500` pre-whitening sweet spot and `step-025000`), and `v2_3-linproj-mask-10k` alongside `mel_80` and `wavlm`, including L4 Linear/BiLSTM CER & WER and held-out MR-STFT/STOI/PESQ.

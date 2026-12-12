@@ -773,6 +773,23 @@ def _participation_ratio(x: torch.Tensor) -> torch.Tensor:
     return (eig.sum() ** 2) / (eig.pow(2).sum() + 1e-8)
 
 
+def _lag_autocorr(x_btd: torch.Tensor, lag: int = 3) -> float:
+    """Mean per-dimension Pearson autocorrelation at ``lag`` frames (``lag=3`` -> 60 ms @ 50 Hz).
+
+    Diagnostic thermometer for speech SSL: ~0 indicates white-noise over-regularization,
+    ~0.95+ indicates temporal low-pass collapse, and ~0.45-0.70 indicates phonetic dynamics.
+    """
+    a = x_btd[:, :-lag, :]
+    b = x_btd[:, lag:, :]
+    a_c = a - a.mean(dim=(0, 1), keepdim=True)
+    b_c = b - b.mean(dim=(0, 1), keepdim=True)
+    num = (a_c * b_c).mean(dim=(0, 1))
+    den = (
+        a_c.square().mean(dim=(0, 1)).sqrt() * b_c.square().mean(dim=(0, 1)).sqrt()
+    ).clamp_min(1.0e-6)
+    return float((num / den).mean().item())
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
@@ -1588,20 +1605,24 @@ def main() -> None:
                     sig_global = _gather_with_grad(sig_flat, world_size, rank)
                     l_reg = reg(sig_global, step=step)
                     reg_stats = {"l_sig": l_reg.detach()}
-                elif visreg_mode == "per_timestep":
-                    sig_flat = p_cat.permute(2, 0, 1).reshape(-1, D_lat)
-                    # Test each (view, timestep) independently across the B_global
-                    # utterances so positional/within-clip variance cannot satisfy
-                    # VISReg without inter-utterance diversity (LeWM / LeJEPA style).
+                else:  # visreg
                     p_vis_src = p_cat[:g] if visreg_global_only else p_cat
                     n_vis_views = num_globals if visreg_global_only else num_views
+                    sig_flat = p_vis_src.permute(2, 0, 1).reshape(-1, D_lat)
                     p_bvtp = p_vis_src.view(n_vis_views, B, D_lat, -1).permute(1, 0, 3, 2).contiguous()
                     p_global_bvtp = _gather_with_grad(p_bvtp, world_size, rank)
                     b_global = p_global_bvtp.size(0)
                     t_steps = p_global_bvtp.size(2)
-                    vis_frame_pop = p_global_bvtp.permute(1, 2, 0, 3).reshape(
-                        n_vis_views * t_steps, b_global, D_lat
-                    )
+                    if visreg_mode == "per_timestep":
+                        # Time-conditional p(z|t): each (view, timestep) tested
+                        # independently across the B_global utterances.
+                        vis_frame_pop = p_global_bvtp.permute(1, 2, 0, 3).reshape(
+                            n_vis_views * t_steps, b_global, D_lat
+                        )
+                    else:
+                        # Full Marginal p(z) across all (B_global * V * T) tokens:
+                        # ensures N_pop >> D_lat so high-D rank collapse cannot hide.
+                        vis_frame_pop = p_global_bvtp.reshape(1, -1, D_lat)
                     l_reg_frame, visreg_stats = reg.forward_with_terms(vis_frame_pop)
                     l_reg = l_reg_frame
                     reg_stats = {
@@ -1620,25 +1641,23 @@ def main() -> None:
                         reg_stats["visreg/utt_loss"] = l_reg_utt.detach()
                         reg_stats["l_vis"] = l_reg.detach()
                     if visreg_temp_diff_w > 0.0 and t_steps > 1:
-                        # Temporal-difference VISReg across utterances on (p_{b,t+lag} - p_{b,t}):
-                        # static speaker vectors cancel to 0 (penalized by scale_loss) and
-                        # deterministic positional encodings cancel across b (penalized by
-                        # center/scale_loss), forcing genuine per-utterance phonetic dynamics.
+                        # Temporal-difference VISReg on (p_{b,t+lag} - p_{b,t}):
+                        # Var(p_t) = 1 and Var(p_{t+lag} - p_t) = 1 <=> rho(lag) = 0.5,
+                        # penalizing both white-noise (rho=0, std=sqrt(2)) and
+                        # low-pass/static-speaker collapse (rho->1, std->0).
                         lag = min(visreg_temp_diff_lag, t_steps - 1)
                         p_diff = p_global_bvtp[:, :, lag:, :] - p_global_bvtp[:, :, :-lag, :]
-                        vis_diff_pop = p_diff.permute(1, 2, 0, 3).reshape(
-                            n_vis_views * (t_steps - lag), b_global, D_lat
-                        )
+                        if visreg_mode == "per_timestep":
+                            vis_diff_pop = p_diff.permute(1, 2, 0, 3).reshape(
+                                n_vis_views * (t_steps - lag), b_global, D_lat
+                            )
+                        else:
+                            vis_diff_pop = p_diff.reshape(1, -1, D_lat)
                         diff_center, diff_scale, diff_shape = reg.terms(vis_diff_pop)
                         l_reg_diff = diff_scale + diff_shape + diff_center
                         l_reg = l_reg + visreg_temp_diff_w * l_reg_diff
                         reg_stats["visreg/temp_diff_loss"] = l_reg_diff.detach()
                         reg_stats["l_vis"] = l_reg.detach()
-                else:  # legacy pooled visreg (N=1, B=T'*V*B_global)
-                    sig_flat = p_cat.permute(2, 0, 1).reshape(-1, D_lat)
-                    sig_global = _gather_with_grad(sig_flat, world_size, rank)
-                    l_reg, visreg_stats = reg.forward_with_terms(sig_global.unsqueeze(0))
-                    reg_stats = {"l_vis": l_reg.detach(), **visreg_stats}
 
                 # Diagnostic slicing: compare global-0 vs local-0 (clean vs masked signal).
                 z_a = z_cat[:B]               # view-0 encoder embeddings (decoder + diagnostics)
@@ -2163,6 +2182,14 @@ def main() -> None:
                             p_g0_btp - p_g0_btp.mean(dim=1, keepdim=True)
                         ).reshape(-1, p_g0_btp.size(2))
                         log_stats["p_rank_res"] = _participation_ratio(p_res).item()
+                    if z32.size(2) > 3:
+                        log_stats["latent/z/lag3_corr"] = _lag_autocorr(
+                            z32.permute(0, 2, 1), lag=3
+                        )
+                    if p_g0_btp.size(1) > 3:
+                        log_stats["projector/p/lag3_corr"] = _lag_autocorr(
+                            p_g0_btp, lag=3
+                        )
                     log_stats.update(
                         representation_distribution_stats(z_frames, prefix="latent/z")
                     )

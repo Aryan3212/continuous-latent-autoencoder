@@ -92,14 +92,17 @@ Conceptual generator objective:
 
 `recon_weight·L_recon + wav_l1_weight·L_wav + jepa_weight·L_jepa + reg_weight·L_reg + adv_weight·λ·L_adv + fm_weight·L_fm`
 
-`loss.visreg.mode` selects legacy `pooled` (`N=1`) or v2 `per_timestep`
-(`(V_vis*T', B_global, P)` across independent utterances with unit-RMS-normalized
-finite-batch quantile targets, `global_views_only: true` to regularize unmasked
-global views only, optional `temp_diff_weight` / `temp_diff_lag` VISReg across
-utterances on `(p_{b,t+lag} - p_{b,t})` to forbid time-constant speaker collapse
-and deterministic positional shortcuts, plus optional scale-free `utt_weight`-weighted
-center+shape utterance-mean VISReg on `(V_vis, B_global, P)`, default `0.0` in v2
-to avoid temporal smoothing).
+`loss.visreg.mode` selects Full Marginal `pooled` (`N=1`, `(1, B_global*V_vis*T', P)`
+with `N_pop >> P` avoiding finite-batch rank blindness) or Time-conditional
+`per_timestep` (`(V_vis*T', B_global, P)` across independent utterances), both
+with unit-RMS-normalized cached quantile targets, `global_views_only: true` to
+regularize unmasked global views only, optional `temp_diff_weight` /
+`temp_diff_lag` VISReg on `(p_{b,t+lag} - p_{b,t})` (enforcing `rho(lag) = 0.5`
+to penalize both white-noise and low-pass/static-speaker collapse), plus
+optional scale-free `utt_weight`-weighted center+shape utterance-mean VISReg
+on `(V_vis, B_global, P)` (default `0.0` in v2/v3 to avoid temporal smoothing).
+Logging also records empirical 60 ms (`lag=3`) autocorrelations
+(`latent/z/lag3_corr`, `projector/p/lag3_corr`) alongside effective rank.
 `optim.separate_decoder_optim: true` gives `decoder` its own AdamW optimizer
 (zero weight decay on `decoder.head`), cosine schedule, atomic FP16
 `GradScaler` backoff, and gradient clip (`decoder_grad_clip`) independent of
@@ -166,10 +169,12 @@ loads YAML and dotted overrides. Closed choices use `Literal` fields.
 `DatasetConfig` in `data_loading.py` is a runtime dataclass, not YAML schema.
 
 Full configs: `large_2kh.yaml`, `large_2kh_packed.yaml`,
-`large_2kh_packed_25k.yaml`, and `colab_10k_v2.yaml` (50 Hz LayerNorm Conformer
-+ `TransformerVocosDecoder` + per-timestep/utterance FP32 VISReg + separate
-decoder optimizer for 10k-step Colab/Kaggle runs on `bengaliai-speech`; paired
-with `colab_train_v2.ipynb` and `kaggle_train_v2.ipynb`).
+`large_2kh_packed_25k.yaml`, `colab_10k_v2.yaml` (50 Hz LayerNorm Conformer
++ `TransformerVocosDecoder` + per-timestep FP32 VISReg + separate decoder
+optimizer), `v3_glasjepa_50hz.yaml` (50 Hz Log-Mel GLaS-JEPA / unified Vocos),
+and `v3_2_pure_ssl_50hz.yaml` (pure continuous Stage-1 SSL with `mel_cmvn: true`,
+80–200 ms `[MASK]` spans, Full Marginal + 60 ms Dynamic VISReg default /
+exact-ratio Goldilocks SIGReg override; paired with `kaggle_train_v2.ipynb`).
 `large_2kh_packed.yaml` inherits from `large_2kh.yaml` with only
 packed-data loader overrides.
 `large_2kh_packed_25k.yaml` is the packed base configuration with only the
