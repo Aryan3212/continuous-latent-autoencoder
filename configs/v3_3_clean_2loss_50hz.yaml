@@ -1,0 +1,200 @@
+# v3.3 Clean 2-Loss Ablation (50 Hz, Zero Time-Masking)
+#
+# Isolates 2-component objectives so losses do not fight each other:
+#   - Slot 1 (default): JEPA + Denoising Reconstruction (l_jepa=1.0, recon=0.5 on local->clean, reg=0.0)
+#       * Frame-by-frame perturbation invariance (perturbed local view vs clean global view)
+#       * Denoising Vocos reconstruction (z_l -> clean wav_a) anchors phonemes without collapse
+#   - Slot 2 (CLI overrides): Full Faithful Reconstruction + Full Marginal 60 ms Dynamic VISReg
+#       * aug.waveform_aug_local.enabled=false loss.jepa.weight=0.0
+#       * loss.recon_views=global loss.recon_weight=1.0 loss.visreg.weight=2.0
+#
+# Clean fixes from v3.2 audit:
+#   - encoder.dropout=0.0 eliminates 40 stochastic dropout ops on the clean stop-grad target.
+#   - mel_cmvn=true strips static volume/mic shortcuts.
+#   - Zero time-masking (frontend_frame_local_mask.enabled=false, jepa.masked_only=false).
+
+run:
+  seed: 42
+  amp: true
+  amp_dtype: fp16
+  out_dir: "runs"
+  hf_repo_id: null
+  hf_private: false
+  hf_auto_publish: true
+  wandb:
+    enabled: true
+    project: "continuous-latent-ae"
+    name: "v3_3-jepa-denoise-10k"
+
+data:
+  sample_rate: 16000
+  segment_seconds: 5.0            # 250 frames @ 50 Hz
+  backend: files
+  train_manifest: "data/manifests/train.jsonl"
+  val_manifest: "data/manifests/val.jsonl"
+  num_workers: 2
+  pin_memory: true
+  persistent_workers: true
+  prefetch_factor: 2
+  repeat_short_clips: true
+
+aug:
+  clean_first_global_view: true
+  waveform_aug_global:
+    enabled: false
+  waveform_aug_local:
+    enabled: true
+    noise_prob: 0.70
+    noise_snr_min: 8.0
+    noise_snr_max: 22.0
+    lowpass_prob: 0.35
+    lowpass_min_freq: 3000.0
+    lowpass_max_freq: 7500.0
+    gain_prob: 0.70
+    gain_min: 0.5
+    gain_max: 1.5
+    clip_prob: 0.10
+    clip_min: 0.7
+  waveform_aug_local_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  frontend_frame_global_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  frontend_frame_local_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  decoder_input_mask:
+    enabled: false
+    ratio: 0.0
+    min_span_frames: 4
+    max_span_frames: 8
+  decoder_input_noise:
+    enabled: false
+    std: 0.0
+
+model:
+  frontend:
+    frontend_type: logmel
+    sample_rate: 16000
+    n_mels: 80
+    mel_n_fft: 512
+    mel_win_length: 400           # 25 ms @ 16 kHz
+    mel_hop_length: 80            # 5 ms @ 16 kHz (200 Hz -> stride 4 = exact 50 Hz)
+    mel_eps: 1.0e-5
+    mel_cmvn: true
+    channels: [256, 512]
+    kernels: [5, 5]
+    strides: [2, 2]               # 80 * 4 = 320 samples/frame -> exact 50 Hz
+    groups: 4
+    exact_padding: true
+  encoder:
+    encoder_type: conformer
+    d_model: 384
+    n_layers: 8
+    num_heads: 6
+    feedforward_dim: 1536
+    dropout: 0.0                  # Deterministic clean target (no 40-op dropout noise)
+    cnn_module_kernel: 31         # 620 ms local phonetic context
+    conv_norm: layernorm
+    use_se: false
+    use_mask_token: false
+    mhc:
+      enabled: false
+  decoder:
+    decoder_type: transformer_istft
+    d_model: 384
+    n_layers: 4
+    num_heads: 6
+    feedforward_dim: 1536
+    convnext_layers: 2
+    convnext_kernel: 7
+    dropout: 0.0
+    istft_n_fft: 640
+    istft_hop_length: 160
+    istft_win_length: 640
+    istft_head: polar
+  projector:
+    hidden_dim: 512
+    output_dim: 128
+    n_hidden_layers: 0
+  predictor:
+    enabled: false
+
+loss:
+  recon_type: stft
+  recon_views: local              # Denoising: reconstruct clean wav_a from perturbed z_l
+  recon_weight: 0.5
+  wav_l1_weight: 0.0
+  recon_log_start_step: 10
+  reg_type: visreg
+  stft:
+    fft_sizes: [256, 512, 1024, 2048]
+    hop_ratio: 0.25
+    win_ratio: 1.0
+    center: true
+    window: hann
+    logmag_eps: 1.0e-3
+    sc_weight: 0.5
+    mag_weight: 1.0
+    logmag_weight: 1.0
+    complex_weight: 0.0
+  jepa:
+    weight: 1.0
+    num_globals: 1
+    num_locals: 1
+    stop_grad_target: true
+    masked_only: false            # Frame-by-frame perturbation invariance across all frames
+  visreg:
+    weight: 0.0                   # Slot 1: 0.0 (2-loss JEPA+Denoise); Slot 2: override to 2.0
+    num_projections: 256
+    mode: pooled                  # Full Marginal p(z): N = 16,000 >> D = 128
+    global_views_only: true
+    utt_weight: 0.0
+    temp_diff_weight: 1.0
+    temp_diff_lag: 3              # 60 ms dynamic VISReg
+  sigreg:
+    weight: 0.0
+    num_slices: 256
+    t_max: 5.0
+    n_points: 17
+    global_views_only: true
+  adv:
+    enabled: false
+
+optim:
+  lr: 1.5e-4
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  weight_decay: 1.0e-3
+  grad_clip: 4.0
+  separate_decoder_optim: true
+  decoder_lr: 5.0e-4
+  decoder_weight_decay: 1.0e-4
+  decoder_grad_clip: 2.0
+  scheduler:
+    warmup_steps: 1000
+    total_steps: 10000
+    min_lr_ratio: 0.05
+
+train:
+  batch_size: 32                  # 32/gpu x 2 GPUs = 64 utts x 5.0s = 320 s/step
+  grad_accum_steps: 1
+  max_steps: 10000                # ~2.5h on Kaggle T4 x2
+  log_interval_steps: 50
+  eval_interval_steps: 5000
+  save_interval_steps: 2500
+  probe_interval_steps: 500
+  val_batches: 10
+  online_probe:
+    enabled: true
+    lr: 1.0e-3
+    weight_decay: 1.0e-5
+    val_samples: 128
+    max_vocab_rows: 50000
