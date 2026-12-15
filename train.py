@@ -1707,7 +1707,9 @@ def main() -> None:
                     l_wav_ps = (x_hat_all - clean_targets).abs().mean(dim=(1, 2))
                     l_wav = l_wav_ps.mean()
                 else:
+                    x_hat_all = wav_a
                     x_hat = wav_a
+                    clean_targets = wav_a
                     l_recon = z_a.new_zeros(())
                     l_wav = z_a.new_zeros(())
                     recon_stats = {}
