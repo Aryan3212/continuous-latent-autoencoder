@@ -2035,7 +2035,7 @@ def main() -> None:
                 scaler.step(optimizer_dec)
         else:
             scaler.step(optimizer)
-            if optimizer_dec is not None:
+            if optimizer_dec is not None and run_decoder:
                 scaler.step(optimizer_dec)
         scaler.update()
         scaler_scale_after = float(scaler.get_scale()) if scaler.is_enabled() else 1.0
