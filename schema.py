@@ -295,7 +295,7 @@ class SIGRegCfg(_Base):
 class VISRegCfg(_Base):
     weight: float = 0.05
     num_projections: int = Field(256, ge=1)
-    mode: Literal["pooled", "per_timestep"] = "pooled"
+    mode: Literal["pooled", "per_timestep", "within_clip"] = "pooled"
     utt_weight: float = Field(0.0, ge=0.0)
     temp_diff_weight: float = Field(0.0, ge=0.0)
     temp_diff_lag: int = Field(5, ge=1)

@@ -1624,6 +1624,12 @@ def main() -> None:
                         vis_frame_pop = p_global_bvtp.permute(1, 2, 0, 3).reshape(
                             n_vis_views * t_steps, b_global, D_lat
                         )
+                    elif visreg_mode == "within_clip":
+                        # Within-clip p(z|clip): each utterance's T frames form
+                        # their own isotropic population (strips static speaker/room).
+                        vis_frame_pop = p_global_bvtp.reshape(
+                            b_global * n_vis_views, t_steps, D_lat
+                        )
                     else:
                         # Full Marginal p(z) across all (B_global * V * T) tokens:
                         # ensures N_pop >> D_lat so high-D rank collapse cannot hide.
@@ -1655,6 +1661,10 @@ def main() -> None:
                         if visreg_mode == "per_timestep":
                             vis_diff_pop = p_diff.permute(1, 2, 0, 3).reshape(
                                 n_vis_views * (t_steps - lag), b_global, D_lat
+                            )
+                        elif visreg_mode == "within_clip":
+                            vis_diff_pop = p_diff.reshape(
+                                b_global * n_vis_views, t_steps - lag, D_lat
                             )
                         else:
                             vis_diff_pop = p_diff.reshape(1, -1, D_lat)
