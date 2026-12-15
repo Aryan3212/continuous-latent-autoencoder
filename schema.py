@@ -327,7 +327,7 @@ class AdvCfg(_Base):
 
 class LossCfg(_Base):
     recon_type: Literal["stft", "mel"] = "stft"
-    recon_views: Literal["global", "local", "global_local", "all"] = "global"
+    recon_views: Literal["global", "local", "local_first", "global_local", "all"] = "global"
     recon_weight: float = 0.005
     wav_l1_weight: float = Field(0.0, ge=0.0)
     recon_log_start_step: int = 1000

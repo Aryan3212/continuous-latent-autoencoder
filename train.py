@@ -751,8 +751,13 @@ def _global_local_jepa_loss(
         mask_f = local_mask.to(device=p.device, dtype=torch.float32).view(L, B, 1, T)
         mask_count = mask_f.sum()
         if float(mask_count.item()) > 0.0:
-            return ((p_l - center).pow(2) * mask_f).sum() / (mask_count * D)
-        return (p_l - center).pow(2).mean()
+            l_local = ((p_l - center).pow(2) * mask_f).sum() / (mask_count * D)
+        else:
+            l_local = (p_l - center).pow(2).mean()
+        if G >= 2:
+            l_global = (p_g - center).pow(2).mean()
+            return 0.5 * l_global + l_local
+        return l_local
 
     l_global = (p_g - center).pow(2).mean()
     l_jepa = (p_l - center).pow(2).mean()
@@ -1663,51 +1668,51 @@ def main() -> None:
                 z_a = z_cat[:B]               # view-0 encoder embeddings (decoder + diagnostics)
                 z_mask = z_cat[num_globals * B : (num_globals + 1) * B]
 
-                if recon_views == "global":
-                    z_dec = z_a
-                    clean_targets = wav_a
-                elif recon_views == "local":
-                    z_dec = z_cat[g:]
-                    clean_targets = wav_a.repeat(num_locals, 1, 1)
-                elif recon_views == "global_local":
-                    z_dec = torch.cat((z_a, z_mask), dim=0)
-                    clean_targets = wav_a.repeat(2, 1, 1)
-                else:  # all
-                    z_dec = z_cat
-                    clean_targets = wav_a.repeat(num_views, 1, 1)
+                disc_active = disc is not None and step >= adv_start
+                run_decoder = (recon_w > 0.0) or (wav_l1_w > 0.0) or disc_active
+                if run_decoder:
+                    if recon_views == "global":
+                        z_dec = z_a
+                        clean_targets = wav_a
+                    elif recon_views == "local_first":
+                        z_dec = z_mask
+                        clean_targets = wav_a
+                    elif recon_views == "local":
+                        z_dec = z_cat[g:]
+                        clean_targets = wav_a.repeat(num_locals, 1, 1)
+                    elif recon_views == "global_local":
+                        z_dec = torch.cat((z_a, z_mask), dim=0)
+                        clean_targets = wav_a.repeat(2, 1, 1)
+                    else:  # all
+                        z_dec = z_cat
+                        clean_targets = wav_a.repeat(num_views, 1, 1)
 
-                # The decoder corruptions apply to every selected reconstruction
-                # view. This keeps global-only, local-only, and all-view ablations
-                # comparable; selection controls only which views are decoded.
-                if decoder_mask_cfg.enabled:
-                    decoder_masks = make_span_masks(
-                        z_dec.size(0), z_dec.size(-1), decoder_mask_cfg
+                    if decoder_mask_cfg.enabled:
+                        decoder_masks = make_span_masks(
+                            z_dec.size(0), z_dec.size(-1), decoder_mask_cfg
+                        )
+                        z_dec = apply_frame_mask(z_dec, decoder_masks)
+                    if decoder_noise_cfg.enabled:
+                        z_dec = z_dec + decoder_noise_cfg.std * torch.randn_like(z_dec)
+
+                    x_hat_all = model.decoder(z_dec, target_len=wav_a.size(-1))
+                    x_hat = x_hat_all[:B]
+
+                    l_recon_ps, recon_stats_ps = recon_fn(
+                        x_hat_all, clean_targets, return_per_sample=True
                     )
-                    z_dec = apply_frame_mask(z_dec, decoder_masks)
-                if decoder_noise_cfg.enabled:
-                    z_dec = z_dec + decoder_noise_cfg.std * torch.randn_like(z_dec)
+                    l_recon = l_recon_ps.mean()
+                    recon_stats = {k: v.mean().detach() for k, v in recon_stats_ps.items()}
 
-                x_hat_all = model.decoder(z_dec, target_len=wav_a.size(-1))
-                x_hat = x_hat_all[:B]
-
-                # Active reconstruction loss (training signal). Returns
-                # stats prefixed stft_* or mel_* depending on recon_type.
-                l_recon_ps, recon_stats_ps = recon_fn(
-                    x_hat_all, clean_targets, return_per_sample=True
-                )
-                l_recon = l_recon_ps.mean()
-                recon_stats = {k: v.mean().detach() for k, v in recon_stats_ps.items()}
-
-                l_wav_ps = (x_hat_all - clean_targets).abs().mean(dim=(1, 2))
-                l_wav = l_wav_ps.mean()
+                    l_wav_ps = (x_hat_all - clean_targets).abs().mean(dim=(1, 2))
+                    l_wav = l_wav_ps.mean()
+                else:
+                    x_hat = wav_a
+                    l_recon = z_a.new_zeros(())
+                    l_wav = z_a.new_zeros(())
+                    recon_stats = {}
 
                 # ---- Discriminator update (MPD) -------------------------------
-                # The whole GAN path is skipped until step >= adv_start: no point
-                # training D before the generator uses its signal, and skipping it
-                # keeps the pre-GAN phase fast / low-VRAM. Real + detached fake ->
-                # this graph only touches D; requires_grad True so the D backward
-                # (below) accumulates D grads. (Assumes adv_start <= fm_start.)
-                disc_active = disc is not None and step >= adv_start
                 loss_d = None
                 if disc_active:
                     # Spectrograms (real + generated) computed ONCE and reused for
