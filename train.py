@@ -715,6 +715,8 @@ def _global_local_jepa_loss(
     stop_grad_target: bool = False,
     masked_only: bool = False,
     local_mask: torch.Tensor | None = None,
+    loss_type: str = "mse",
+    infonce_temp: float = 0.1,
 ) -> torch.Tensor:
     """JEPA loss: either legacy uniform all-frame MSE or masked-position-only MSE.
 
@@ -746,6 +748,23 @@ def _global_local_jepa_loss(
     center = p_g.mean(dim=0, keepdim=True)
     if stop_grad_target:
         center = center.detach()
+
+    if loss_type == "infonce":
+        # Continuous in-utterance Frame InfoNCE (wav2vec 2.0 / CPC style, zero VQ):
+        # For each frame t in each local view, match against clean center[t] as positive
+        # and all other frames center[t'] (t' != t) in the SAME utterance as negatives.
+        q = F.normalize(p_l, dim=2)          # (L, B, D, T)
+        k = F.normalize(center, dim=2)       # (1, B, D, T)
+        # logits[l, b, t_q, t_k] = cos_sim(q[l, b, :, t_q], k[0, b, :, t_k]) / temp
+        logits = torch.einsum("lbdt,mbds->lbts", q, k) / float(infonce_temp)
+        targets = torch.arange(T, device=p.device).view(1, 1, T).expand(L, B, T)
+        ce = F.cross_entropy(logits.reshape(-1, T), targets.reshape(-1), reduction="none").view(L, B, T)
+        if masked_only and local_mask is not None:
+            mask_f = local_mask.to(device=p.device, dtype=torch.float32).view(L, B, T)
+            mask_count = mask_f.sum()
+            if float(mask_count.item()) > 0.0:
+                return (ce * mask_f).sum() / mask_count
+        return ce.mean()
 
     if masked_only and local_mask is not None:
         mask_f = local_mask.to(device=p.device, dtype=torch.float32).view(L, B, 1, T)
@@ -1600,6 +1619,8 @@ def main() -> None:
                     stop_grad_target=jepa_stop_grad,
                     masked_only=jepa_masked_only,
                     local_mask=jepa_local_mask,
+                    loss_type=cfg.loss.jepa.loss_type,
+                    infonce_temp=cfg.loss.jepa.infonce_temp,
                 )
 
                 # ---- Gaussianisation loss (on projector output) ---------------

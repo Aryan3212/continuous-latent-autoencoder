@@ -276,6 +276,8 @@ class JEPACfg(_Base):
     num_locals: int = Field(4, ge=1)
     stop_grad_target: bool = False
     masked_only: bool = False
+    loss_type: Literal["mse", "infonce"] = "mse"
+    infonce_temp: float = Field(0.1, gt=0.0)
 
 
 class SIGRegCfg(_Base):
