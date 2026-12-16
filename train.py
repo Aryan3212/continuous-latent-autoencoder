@@ -1612,8 +1612,13 @@ def main() -> None:
                             device=device, dtype=torch.float32
                         )
 
+                p_jepa_cat = (
+                    torch.cat((model.projector(h0_cat[:g]), p_cat[g:]), dim=0)
+                    if cfg.loss.jepa.target_source == "frontend"
+                    else p_cat
+                )
                 l_jepa = _global_local_jepa_loss(
-                    p_cat,
+                    p_jepa_cat,
                     num_globals=num_globals,
                     num_locals=num_locals,
                     stop_grad_target=jepa_stop_grad,

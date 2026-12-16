@@ -278,6 +278,7 @@ class JEPACfg(_Base):
     masked_only: bool = False
     loss_type: Literal["mse", "infonce"] = "mse"
     infonce_temp: float = Field(0.1, gt=0.0)
+    target_source: Literal["encoder", "frontend"] = "encoder"
 
 
 class SIGRegCfg(_Base):
