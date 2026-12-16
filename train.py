@@ -720,6 +720,7 @@ def _global_local_jepa_loss(
     infonce_temp: float = 0.1,
     infonce_min_neg_lag: int = 2,
     infonce_masked_negatives_only: bool = True,
+    sum_over_dim: bool = False,
 ) -> torch.Tensor:
     """JEPA loss: MSE (all-frame or masked-only) or continuous in-utterance Frame InfoNCE.
 
@@ -822,8 +823,10 @@ def _global_local_jepa_loss(
         mask_count = mask_f.sum()
         has_mask = mask_count > 0.0
         sq_err = (p_l - center).pow(2)
-        masked_mse = (sq_err * mask_f).sum() / (mask_count.clamp_min(1.0) * D)
-        l_local = torch.where(has_mask, masked_mse, sq_err.mean())
+        denom = mask_count.clamp_min(1.0) if sum_over_dim else (mask_count.clamp_min(1.0) * D)
+        masked_mse = (sq_err * mask_f).sum() / denom
+        fallback_mse = sq_err.sum(dim=2).mean() if sum_over_dim else sq_err.mean()
+        l_local = torch.where(has_mask, masked_mse, fallback_mse)
         if G >= 2:
             l_global = (p_g - center).pow(2).mean()
             return 0.5 * l_global + l_local
@@ -1727,6 +1730,7 @@ def main() -> None:
                     infonce_temp=cfg.loss.jepa.infonce_temp,
                     infonce_min_neg_lag=cfg.loss.jepa.infonce_min_neg_lag,
                     infonce_masked_negatives_only=cfg.loss.jepa.infonce_masked_negatives_only,
+                    sum_over_dim=cfg.loss.jepa.sum_over_dim,
                 )
 
                 # ---- Gaussianisation loss (on projector / target_projector output) ----

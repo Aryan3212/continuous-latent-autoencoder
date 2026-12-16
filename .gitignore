@@ -24,6 +24,7 @@ wandb/
 
 # Hardcoded credentials (ship _creds.example.py as template instead).
 clae_data/_creds.py
+modal_train.py
 
 # Editor
 .vscode/

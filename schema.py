@@ -290,6 +290,7 @@ class JEPACfg(_Base):
     infonce_min_neg_lag: int = Field(2, ge=0)
     infonce_masked_negatives_only: bool = True
     target_source: Literal["encoder", "frontend"] = "encoder"
+    sum_over_dim: bool = False
 
 
 class SIGRegCfg(_Base):
