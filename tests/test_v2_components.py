@@ -535,3 +535,24 @@ def test_cross_utt_var_blocks_rope_positional_shortcut_and_logmel_cmvn_preserves
     assert hinge_cheat.item() > 0.95
     assert hinge_healthy.item() < 0.05
 
+
+def test_logmel_conv_melspec_matches_torchaudio_and_leaves_state_dict_unchanged() -> None:
+    from models.frontend_conv import LogMelFrontend
+
+    cfg = load_config("configs/v3_glasjepa_50hz.yaml")
+    frontend = LogMelFrontend(cfg.model.frontend)
+
+    state_keys = set(frontend.state_dict().keys())
+    assert "_dft_cos" not in state_keys
+    assert "_dft_sin" not in state_keys
+    assert "_mel_fb_t" not in state_keys
+
+    torch.manual_seed(42)
+    for num_samples in (48000, 16123):
+        wav = torch.randn(2, num_samples, dtype=torch.float32)
+        mel_conv = frontend._conv_melspec(wav)
+        mel_ref = frontend.melspec(wav)
+        assert mel_conv.shape == mel_ref.shape
+        assert torch.allclose(mel_conv, mel_ref, rtol=1.0e-4, atol=1.0e-4)
+
+

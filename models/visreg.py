@@ -34,25 +34,26 @@ class VISReg(nn.Module):
     def __init__(self, cfg: VISRegCfg):
         super().__init__()
         self.K = cfg.num_projections
-        self._target_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
+        self._target_cache: dict[tuple[int, str], torch.Tensor] = {}
 
     def _get_target(self, B: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        key = (int(B), device)
+        key = (int(B), str(device))
         target = self._target_cache.get(key)
         if target is None:
-            q = torch.linspace(1, B, B, device=device, dtype=torch.float32) / (B + 1)
+            q = torch.linspace(1, B, B, device="cpu", dtype=torch.float32) / (B + 1)
             target = torch.erfinv(2 * q - 1).mul_(math.sqrt(2))
             if B >= 2:
                 # Match target RMS to 1.0 to remove finite-batch (B=32/64) quantile truncation bias against z_norm's unit empirical RMS.
                 target = target / target.square().mean().sqrt().clamp_min(1.0e-6)
+            target = target.to(device=device, dtype=torch.float32)
             self._target_cache[key] = target
         return target.to(dtype=dtype)
 
     def terms(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Run statistics, random projections, sorting, and quantile matching in FP32
         # so BF16/FP16 autocast never corrupts tail quantiles or small variances.
-        autocast_dev = "cuda" if z.device.type == "cuda" else "cpu"
-        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+        autocast_dev = z.device.type if z.device.type in ("cuda", "xla", "cpu") else "cpu"
+        with torch.autocast(device_type=autocast_dev, enabled=False):
             z32 = z.float()
             _, B, D = z32.shape
 

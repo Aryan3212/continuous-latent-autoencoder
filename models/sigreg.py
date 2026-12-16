@@ -53,13 +53,20 @@ class SlicingUnivariateTest(nn.Module):
 
     def forward(self, x: torch.Tensor, step: int) -> torch.Tensor:
         # x: (N, D)
-        autocast_dev = "cuda" if x.device.type == "cuda" else "cpu"
-        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+        autocast_dev = x.device.type if x.device.type in ("cuda", "xla", "cpu") else "cpu"
+        with torch.autocast(device_type=autocast_dev, enabled=False):
             x32 = x.float()
             with torch.no_grad():
-                gen = self._get_generator(x32.device, int(step))
-                A = torch.randn(x32.size(-1), self.num_slices, device=x32.device, dtype=torch.float32, generator=gen)
-                A /= A.norm(p=2, dim=0)
+                if x32.device.type == "xla":
+                    cpu_dev = torch.device("cpu")
+                    gen = self._get_generator(cpu_dev, int(step))
+                    A = torch.randn(x32.size(-1), self.num_slices, device=cpu_dev, dtype=torch.float32, generator=gen)
+                    A /= A.norm(p=2, dim=0)
+                    A = A.to(device=x32.device, dtype=torch.float32)
+                else:
+                    gen = self._get_generator(x32.device, int(step))
+                    A = torch.randn(x32.size(-1), self.num_slices, device=x32.device, dtype=torch.float32, generator=gen)
+                    A /= A.norm(p=2, dim=0)
 
             sliced = x32 @ A  # (N, M)
             stats = self.univariate_test(sliced)  # (M,)

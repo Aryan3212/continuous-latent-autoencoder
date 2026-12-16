@@ -67,13 +67,15 @@ class LogMelFrontend(nn.Module):
         super().__init__()
         import torchaudio
 
+        self.n_fft = int(cfg.mel_n_fft)
+        self.win_length = int(cfg.mel_win_length)
         self.hop_length = int(cfg.mel_hop_length)
         self.mel_eps = float(cfg.mel_eps)
         self.cmvn = bool(cfg.mel_cmvn)
         self.melspec = torchaudio.transforms.MelSpectrogram(
             sample_rate=int(cfg.sample_rate),
-            n_fft=int(cfg.mel_n_fft),
-            win_length=int(cfg.mel_win_length),
+            n_fft=self.n_fft,
+            win_length=self.win_length,
             hop_length=self.hop_length,
             f_min=float(cfg.mel_fmin),
             f_max=cfg.mel_fmax,
@@ -81,16 +83,44 @@ class LogMelFrontend(nn.Module):
             power=2.0,
             center=True,
         )
+        win = self.melspec.spectrogram.window.detach().float().cpu()
+        pad_l = (self.n_fft - self.win_length) // 2
+        pad_r = self.n_fft - self.win_length - pad_l
+        win_padded = F.pad(win, (pad_l, pad_r))
+        n_freqs = self.n_fft // 2 + 1
+        k = torch.arange(n_freqs, dtype=torch.float32).unsqueeze(1)
+        n = torch.arange(self.n_fft, dtype=torch.float32).unsqueeze(0)
+        ang = 2.0 * math.pi * k * n / float(self.n_fft)
+        dft_cos = (win_padded.unsqueeze(0) * torch.cos(ang)).unsqueeze(1).contiguous()
+        dft_sin = (-win_padded.unsqueeze(0) * torch.sin(ang)).unsqueeze(1).contiguous()
+        mel_fb_t = self.melspec.mel_scale.fb.detach().float().cpu().t().contiguous()
+        self.register_buffer("_dft_cos", dft_cos, persistent=False)
+        self.register_buffer("_dft_sin", dft_sin, persistent=False)
+        self.register_buffer("_mel_fb_t", mel_fb_t, persistent=False)
+
         self.net = _build_conv_stack(int(cfg.n_mels), cfg)
         self.out_channels = cfg.channels[-1]
         self.total_stride = cfg.total_stride
 
+    def _conv_melspec(self, wav: torch.Tensor) -> torch.Tensor:
+        pad = self.n_fft // 2
+        if wav.size(-1) > pad:
+            left = wav[:, 1 : pad + 1].flip(-1)
+            right = wav[:, -pad - 1 : -1].flip(-1)
+            wav_pad = torch.cat((left, wav, right), dim=-1).unsqueeze(1)
+        else:
+            wav_pad = F.pad(wav.unsqueeze(1), (pad, pad), mode="reflect")
+        re = F.conv1d(wav_pad, self._dft_cos.float(), stride=self.hop_length)
+        im = F.conv1d(wav_pad, self._dft_sin.float(), stride=self.hop_length)
+        power = re.square() + im.square()
+        return torch.matmul(self._mel_fb_t.float(), power)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (B, 1, L)
-        autocast_dev = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
-        with torch.amp.autocast(device_type=autocast_dev, enabled=False):
+        autocast_dev = x.device.type if x.device.type in ("cuda", "xla", "cpu") else "cpu"
+        with torch.autocast(device_type=autocast_dev, enabled=False):
             wav = x.squeeze(1).float()                          # (B, L)
-            mel = self.melspec(wav)                             # (B, n_mels, floor(L/hop)+1)
+            mel = self._conv_melspec(wav) if x.device.type == "xla" else self.melspec(wav)  # (B, n_mels, floor(L/hop)+1)
             t_mel = max(1, math.ceil(wav.size(-1) / self.hop_length))
             mel = mel[..., :t_mel]                              # (B, n_mels, ceil(L/hop))
             h = torch.log(mel.clamp_min(0.0) + self.mel_eps)

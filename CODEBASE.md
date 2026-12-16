@@ -29,7 +29,8 @@ top-level state-dict prefixes:
     scalar std when `mel_cmvn: true` so quiet high-frequency bins are not amplified)
     + exact-padded strided Conv1d subsampler
     (`mel_hop_length * prod(strides) = total_stride`, e.g., `80 * 4 = 320` →
-    exact 50 Hz).
+    exact 50 Hz; uses non-persistent FP32 real DFT Conv1d basis buffers
+    `_conv_melspec` automatically on `xla` devices to avoid complex `torch.stft`).
   `FrontendCfg.total_stride` gives exact samples per encoder frame for both.
 - `encoder` — `Encoder`, `(B, C, T') → (B, D, T')`; macaron FFNs, rotary
   attention, and convolution. `encoder_type` selects Conformer or FastConformer;
@@ -142,7 +143,13 @@ reported loss remains world-size invariant.
 
 `train.py` is a CUDA entrypoint supporting one process or NCCL DDP via
 `torchrun`. It owns checkpointing, W&B/JSONL logging, accumulation, AMP, the
-optional discriminator optimizer, and profiling.
+optional discriminator optimizer, and profiling. `train_tpu.py` is the companion
+dedicated PyTorch/XLA (`TPU v5e-8`, 8-core `xmp.spawn` + native `bf16` MXU)
+Stage-1 SSL entrypoint sharing the exact `Config` schema, W&B metric keys,
+detached CPU `_OnlineCTCProbe` (evaluated on static `(16, 1, seg_samples)` XLA
+batches), memory-mapped PCM16 corpus preloading, and byte-identical CPU
+checkpoints (`xm.save(..., master_only=True)` + HF Hub auto-publish) so
+`kaggle_eval_v2.ipynb` and `train.py` consume TPU checkpoints without changes.
 
 - Frontend and decoder stride products must match; the schema validates this.
 - cuDNN benchmarking is enabled for fixed-shape training throughput; this is
@@ -189,7 +196,8 @@ optimizer), `v3_glasjepa_50hz.yaml` (50 Hz Log-Mel GLaS-JEPA / unified Vocos),
 `v3_2_pure_ssl_50hz.yaml`, `v3_3_clean_2loss_50hz.yaml`, and
 `v3_6_subset_mvct_50hz.yaml` (clean 50h zero-repeat `min_duration_seconds: 3.5`,
 `segment_seconds: 4.0` MVCT Stage-1 SSL benchmark for faithful GLaS-JEPA and
-continuous wav2vec 2.0 reproductions; paired with `kaggle_train_v2.ipynb`).
+continuous wav2vec 2.0 reproductions; paired with `kaggle_train_v2.ipynb` for
+GPU DDP and `kaggle_train_tpu.ipynb` for 8-core `TPU v5e-8`).
 `large_2kh_packed.yaml` inherits from `large_2kh.yaml` with only
 packed-data loader overrides.
 `large_2kh_packed_25k.yaml` is the packed base configuration with only the

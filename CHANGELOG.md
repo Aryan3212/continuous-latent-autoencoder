@@ -2,6 +2,15 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-16 — PyTorch/XLA (`TPU v5e-8`) Stage-1 SSL Trainer (`train_tpu.py` & `kaggle_train_tpu.ipynb`)
+
+- **XLA-Safe Frontend & Isotropic Regularizers (`models/frontend_conv.py`, `models/sigreg.py`, `models/visreg.py`, `tests/test_v2_components.py`):**
+  - Added non-persistent (`persistent=False`, leaving `state_dict` keys unchanged) FP32 real cosine/sine DFT Conv1d basis buffers and `_conv_melspec` (slice-flip reflect padding + `F.conv1d` + mel filterbank `matmul`) in `LogMelFrontend`, dispatched automatically on `xla` devices to bypass complex `torch.stft` / `fft_r2c`, verified within `1e-4` of `torchaudio.transforms.MelSpectrogram`.
+  - Updated `SIGReg` and `VISReg` to disable `"xla"` autocast explicitly, sample CPU-seeded `SIGReg` random slice matrices before `.to(device)` on XLA, and compute/cache `VISReg` quantile `torch.erfinv` targets in FP32 on CPU keyed by `(int(B), str(device))`.
+- **Dedicated 8-Core `TPU v5e-8` Trainer & Kaggle Notebook (`train_tpu.py`, `kaggle_train_tpu.ipynb`, `CODEBASE.md`):**
+  - Added `train_tpu.py`: pre-decodes the 50h subset once in 16 threads into a single `~1.6 GB` memory-mapped PCM16 cache on `/kaggle/tmp` before `xmp.spawn(..., start_method="spawn")`, runs 100% static-shape `bf16` MXU forward/backward steps with `torch_xla.core.functions.all_gather` + `reg_scale = world_size` and single-sync `xm.all_reduce`, runs a detached CPU `_TPUOnlineCTCProbe` evaluated on fixed `(16, 1, 64000)` validation batches, logs identical W&B diagnostics, and saves CUDA-compatible CPU checkpoints via `xm.save(..., master_only=True)` with background HF Hub auto-publish.
+  - Added `kaggle_train_tpu.ipynb`: 6-cell Kaggle `TPU v5e-8` notebook (`10/core × 8 cores × 4.0s = 80` global batch = `320 s/step`, `25,000` steps) with automatic `torch_xla[tpu]` / `torchaudio` wheel bootstrap if absent on the host VM.
+
 ## 2026-12-16 — v3.6 Clean 50h Zero-Repeat SSL MVCT Fixes: Faithful GLaS-JEPA & Continuous wav2vec 2.0
 
 - **Data, CMVN, and Span-Masking Fixes (`schema.py`, `data_loading.py`, `models/frontend_conv.py`):**
