@@ -1612,11 +1612,12 @@ def main() -> None:
                             device=device, dtype=torch.float32
                         )
 
-                p_jepa_cat = (
-                    torch.cat((model.projector(h0_cat[:g]), p_cat[g:]), dim=0)
-                    if cfg.loss.jepa.target_source == "frontend"
-                    else p_cat
-                )
+                if cfg.loss.jepa.target_source == "frontend":
+                    raw_enc = model.encoder.module if is_dist else model.encoder
+                    h0_proj = raw_enc.in_proj(h0_cat[:g])
+                    p_jepa_cat = torch.cat((model.projector(h0_proj), p_cat[g:]), dim=0)
+                else:
+                    p_jepa_cat = p_cat
                 l_jepa = _global_local_jepa_loss(
                     p_jepa_cat,
                     num_globals=num_globals,
