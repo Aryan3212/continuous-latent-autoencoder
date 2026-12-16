@@ -2,6 +2,18 @@
 
 Date format: `YYYY-MM-DD`
 
+## 2026-12-16 — v3.6 Clean 50h Zero-Repeat SSL MVCT Fixes: Faithful GLaS-JEPA & Continuous wav2vec 2.0
+
+- **Data, CMVN, and Span-Masking Fixes (`schema.py`, `data_loading.py`, `models/frontend_conv.py`):**
+  - Added `data.min_duration_seconds` and `data.max_hours` to `DataCfg` / `AudioDataset` (with parallel 8-thread `sf.info` 50h subset construction in `kaggle_train_v2.ipynb`) so `repeat_short_clips: false` (`min_duration_seconds: 3.5, segment_seconds: 4.0`) eliminates periodic `_repeat_crop` copy-paste shortcuts and duplicate InfoNCE false negatives while keeping 3.5–4.0s uncropped clips active for `_OnlineCTCProbe`.
+  - Added `SpanMaskCfg.min_gap_frames` (default `1`) in `make_span_masks` to prevent 160–200 ms spans from coalescing into 400–800 ms blind super-spans.
+  - Updated `LogMelFrontend(mel_cmvn=True)` to combine per-bin mean subtraction with utterance-global scalar std normalization so quiet high-frequency MP3 noise bins are not amplified to unit variance.
+- **Continuous wav2vec 2.0, GLaS-JEPA, and VISReg Fixes (`models/autoencoder.py`, `train.py`, `configs/v3_6_subset_mvct_50hz.yaml`, `tests/test_v2_components.py`):**
+  - Added DDP-wrapped `TargetProjector` (`LayerNorm(C) + Linear(C, P)` on `Autoencoder`) for `loss.jepa.target_source: frontend`, removing the `model.encoder.module.in_proj` DDP bypass and decoupling frontend target projection from `projector(z_L8)`.
+  - Upgraded `_global_local_jepa_loss` (`loss_type="infonce"`) to exclude overlapping-receptive-field neighbors (`|t_q - t_k| <= infonce_min_neg_lag`), restrict distractors to masked valid speech frames (`infonce_masked_negatives_only: true`), mask trailing padded frames via `valid_mask`, and eliminate `.item()` CUDA syncs.
+  - Removed broken `within_clip` VISReg mode and obsolete `configs/v3_5_multiview_lejepa_50hz.yaml`; added `VISRegCfg.cross_utt_var_weight` (1D cross-utterance variance hinge blocking RoPE positional shortcuts in `pooled` mode) and `temp_diff_shape_weight` (default `0.0`), plus per-microbatch `SIGReg` slice seeding under `grad_accum > 1`.
+  - Added `configs/v3_6_subset_mvct_50hz.yaml` (`50h`, `25k` steps = `2,222` exposure-hours = `~44.4` epochs, `mean_D` MSE + all-token `SIGReg` `weight=0.00008` with `0%` false grad-clipping), skipped untrained-decoder audio eval on `recon_weight=0.0` runs in `kaggle_train_v2.ipynb`, and tightened `extract_clae` `batch_size=4` in `kaggle_eval_v2.ipynb`.
+
 ## 2026-12-12 — v3.2 Pure Continuous SSL: Full Marginal Dynamic VISReg, lag-3 diagnostics, and Goldilocks SIGReg
 
 - **Full Marginal VISReg + 60 ms Dynamic VISReg (`models/visreg.py`, `train.py`):**

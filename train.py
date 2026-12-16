@@ -715,25 +715,29 @@ def _global_local_jepa_loss(
     stop_grad_target: bool = False,
     masked_only: bool = False,
     local_mask: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
     loss_type: str = "mse",
     infonce_temp: float = 0.1,
+    infonce_min_neg_lag: int = 2,
+    infonce_masked_negatives_only: bool = True,
 ) -> torch.Tensor:
-    """JEPA loss: either legacy uniform all-frame MSE or masked-position-only MSE.
+    """JEPA loss: MSE (all-frame or masked-only) or continuous in-utterance Frame InfoNCE.
 
     Asymmetric global/local recipe (DINO/LeJEPA/GLaS-JEPA style):
       - The per-frame center is computed from globals only (anchor).
       - When ``masked_only=False`` (default), all global and local frames are
         pulled toward this center uniformly.
-      - When ``masked_only=True`` and ``local_mask`` is provided, MSE is
+      - When ``masked_only=True`` and ``local_mask`` is provided, loss is
         computed strictly on the masked local frames (``local_mask == 1``),
         eliminating unmasked-frame averaging and focusing JEPA on masked
         phonetic prediction.
       - When ``stop_grad_target=False``, gradients flow through globals as in
-        LeJEPA; when ``True``, ``center`` is detached.
+        LeJEPA / wav2vec 2.0; when ``True``, ``center`` is detached.
 
     p_cat: (V*B, P, T'), V = num_globals + num_locals.
            First num_globals*B rows are globals, rest are locals.
     local_mask: optional (L*B, T') float/bool tensor with 1 on masked local frames.
+    valid_mask: optional (B, T') bool/float tensor with 1 on non-padded speech frames.
     """
     G = int(num_globals)
     L = int(num_locals)
@@ -749,30 +753,77 @@ def _global_local_jepa_loss(
     if stop_grad_target:
         center = center.detach()
 
+    valid_b_t: torch.Tensor | None = None
+    if valid_mask is not None:
+        valid_b_t = valid_mask.to(device=p.device, dtype=torch.float32).view(1, B, T) > 0.5
+
     if loss_type == "infonce":
         # Continuous in-utterance Frame InfoNCE (wav2vec 2.0 / CPC style, zero VQ):
-        # For each frame t in each local view, match against clean center[t] as positive
-        # and all other frames center[t'] (t' != t) in the SAME utterance as negatives.
-        q = F.normalize(p_l, dim=2)          # (L, B, D, T)
-        k = F.normalize(center, dim=2)       # (1, B, D, T)
-        # logits[l, b, t_q, t_k] = cos_sim(q[l, b, :, t_q], k[0, b, :, t_k]) / temp
-        logits = torch.einsum("lbdt,mbds->lbts", q, k) / float(infonce_temp)
-        targets = torch.arange(T, device=p.device).view(1, 1, T).expand(L, B, T)
-        ce = F.cross_entropy(logits.reshape(-1, T), targets.reshape(-1), reduction="none").view(L, B, T)
-        if masked_only and local_mask is not None:
-            mask_f = local_mask.to(device=p.device, dtype=torch.float32).view(L, B, T)
-            mask_count = mask_f.sum()
-            if float(mask_count.item()) > 0.0:
-                return (ce * mask_f).sum() / mask_count
-        return ce.mean()
+        # For each frame t_q in each local view, match against clean center[t_q] as
+        # positive and distractors center[t_k] with |t_q - t_k| > infonce_min_neg_lag
+        # (and optionally restricted to masked, non-padded positions) in the SAME utterance.
+        t_idx = torch.arange(T, device=p.device)
+        is_pos = (t_idx.unsqueeze(1) == t_idx.unsqueeze(0)).view(1, 1, T, T)
+        far_neg = (
+            (t_idx.unsqueeze(1) - t_idx.unsqueeze(0)).abs() > int(infonce_min_neg_lag)
+        ).view(1, 1, T, T)
+        if valid_b_t is not None:
+            far_neg_valid = far_neg & valid_b_t.unsqueeze(2)
+            far_neg_base = torch.where(
+                far_neg_valid.any(dim=-1, keepdim=True),
+                far_neg_valid,
+                far_neg.expand(1, B, T, T),
+            )
+        else:
+            far_neg_base = far_neg
+        if infonce_masked_negatives_only and local_mask is not None:
+            mask_bool = (
+                local_mask.to(device=p.device, dtype=torch.float32).view(L, B, T) > 0.5
+            )
+            if valid_b_t is not None:
+                mask_bool = mask_bool & valid_b_t
+            valid_neg = far_neg_base & mask_bool.unsqueeze(2)
+            valid_neg = torch.where(
+                valid_neg.any(dim=-1, keepdim=True),
+                valid_neg,
+                far_neg_base.expand_as(valid_neg),
+            )
+        else:
+            valid_neg = far_neg_base.expand(L, B, T, T)
+        keep = is_pos | valid_neg
+        ac_dev = "cuda" if p.device.type == "cuda" else "cpu"
+        with torch.amp.autocast(device_type=ac_dev, enabled=False):
+            q = F.normalize(p_l.float(), dim=2)          # (L, B, D, T)
+            k = F.normalize(center.float(), dim=2)       # (1, B, D, T)
+            # logits[l, b, t_q, t_k] = cos_sim(q[l, b, :, t_q], k[0, b, :, t_k]) / temp
+            logits = torch.einsum("lbdt,mbds->lbts", q, k) / float(infonce_temp)
+            logits = logits.masked_fill(~keep, -1.0e9)
+            targets = t_idx.view(1, 1, T).expand(L, B, T)
+            ce = F.cross_entropy(
+                logits.reshape(-1, T), targets.reshape(-1), reduction="none"
+            ).view(L, B, T)
+            if masked_only and local_mask is not None:
+                mask_f = local_mask.to(device=p.device, dtype=torch.float32).view(L, B, T)
+                if valid_b_t is not None:
+                    mask_f = mask_f * valid_b_t.to(dtype=torch.float32)
+                mask_count = mask_f.sum()
+                has_mask = mask_count > 0.0
+                masked_ce = (ce * mask_f).sum() / mask_count.clamp_min(1.0)
+                return torch.where(has_mask, masked_ce, ce.mean())
+            if valid_b_t is not None:
+                vf = valid_b_t.to(dtype=torch.float32).expand(L, B, T)
+                return (ce * vf).sum() / vf.sum().clamp_min(1.0)
+            return ce.mean()
 
     if masked_only and local_mask is not None:
         mask_f = local_mask.to(device=p.device, dtype=torch.float32).view(L, B, 1, T)
+        if valid_b_t is not None:
+            mask_f = mask_f * valid_b_t.unsqueeze(2).to(dtype=torch.float32)
         mask_count = mask_f.sum()
-        if float(mask_count.item()) > 0.0:
-            l_local = ((p_l - center).pow(2) * mask_f).sum() / (mask_count * D)
-        else:
-            l_local = (p_l - center).pow(2).mean()
+        has_mask = mask_count > 0.0
+        sq_err = (p_l - center).pow(2)
+        masked_mse = (sq_err * mask_f).sum() / (mask_count.clamp_min(1.0) * D)
+        l_local = torch.where(has_mask, masked_mse, sq_err.mean())
         if G >= 2:
             l_global = (p_g - center).pow(2).mean()
             return 0.5 * l_global + l_local
@@ -1068,6 +1119,8 @@ def main() -> None:
                 segment_seconds=dcfg.segment_seconds,
                 random_crop=True,
                 repeat_short_clips=dcfg.repeat_short_clips,
+                min_duration_seconds=dcfg.min_duration_seconds,
+                max_hours=dcfg.max_hours,
             )
         )
         # DistributedSampler shards the data across ranks under DDP; set_epoch (in
@@ -1135,8 +1188,14 @@ def main() -> None:
     model.to(device)
 
     # One-time trainable-parameter breakdown (replaces scripts/get_param_count.py).
-    repr_module_names = ("frontend", "encoder", "projector") + (
-        ("predictor",) if model.predictor is not None else ()
+    if cfg.loss.jepa.target_source == "frontend" and model.target_projector is None:
+        raise ValueError(
+            "model.target_projector.enabled must be True when loss.jepa.target_source='frontend'"
+        )
+    repr_module_names = (
+        ("frontend", "encoder", "projector")
+        + (("target_projector",) if model.target_projector is not None else ())
+        + (("predictor",) if model.predictor is not None else ())
     )
     _block_params = {
         name: sum(p.numel() for p in getattr(model, name).parameters() if p.requires_grad)
@@ -1368,8 +1427,10 @@ def main() -> None:
     sigreg_global_only = cfg.loss.sigreg.global_views_only
     visreg_mode = cfg.loss.visreg.mode
     visreg_utt_w = cfg.loss.visreg.utt_weight
+    visreg_cross_utt_var_w = cfg.loss.visreg.cross_utt_var_weight
     visreg_temp_diff_w = cfg.loss.visreg.temp_diff_weight
     visreg_temp_diff_lag = cfg.loss.visreg.temp_diff_lag
+    visreg_temp_diff_shape_w = cfg.loss.visreg.temp_diff_shape_weight
     visreg_global_only = cfg.loss.visreg.global_views_only
     # The Gaussianisation loss is gathered across ranks (see loop); DDP averages
     # gradients by 1/W, so scaling its term by world_size restores the single-GPU
@@ -1487,7 +1548,7 @@ def main() -> None:
         # add two extra partial backward passes per microbatch.
         lam_adv_cached: torch.Tensor | None = None
 
-        for _ in range(grad_accum):
+        for micro_idx in range(grad_accum):
             try:
                 batch = next(train_it)
             except StopIteration:
@@ -1591,10 +1652,38 @@ def main() -> None:
                     if captured_mid
                     else None
                 )
+                valid_frame_mask_b: torch.Tensor | None = None
+                if "valid_samples" in batch and not dcfg.repeat_short_clips:
+                    valid_f_counts = torch.tensor(
+                        [
+                            min(t_frames, max(1, math.ceil(int(vs) / samples_per_frame)))
+                            for vs in batch["valid_samples"]
+                        ],
+                        device=device,
+                        dtype=torch.long,
+                    )
+                    valid_frame_mask_b = (
+                        torch.arange(t_frames, device=device).unsqueeze(0)
+                        < valid_f_counts.unsqueeze(1)
+                    )
+
                 if model.predictor is not None:
-                    p_g_cat = model.projector(z_cat[:g])                      # (G*B, P, T')
-                    p_l_cat = model.predictor(z_cat[g:])                      # (L*B, P, T')
-                    p_cat = torch.cat((p_g_cat, p_l_cat), dim=0)              # (V*B, P, T')
+                    if cfg.loss.jepa.target_source == "frontend":
+                        p_l_cat = model.predictor(z_cat[g:])                  # (L*B, P, T')
+                        p_cat = torch.cat(
+                            (p_l_cat.new_zeros((g, p_l_cat.size(1), p_l_cat.size(2))), p_l_cat),
+                            dim=0,
+                        )
+                    else:
+                        p_g_cat = model.projector(z_cat[:g])                  # (G*B, P, T')
+                        p_l_cat = model.predictor(z_cat[g:])                  # (L*B, P, T')
+                        p_cat = torch.cat((p_g_cat, p_l_cat), dim=0)          # (V*B, P, T')
+                elif cfg.loss.jepa.target_source == "frontend":
+                    p_l_cat = model.projector(z_cat[g:])                      # (L*B, P, T')
+                    p_cat = torch.cat(
+                        (p_l_cat.new_zeros((g, p_l_cat.size(1), p_l_cat.size(2))), p_l_cat),
+                        dim=0,
+                    )
                 else:
                     p_cat = model.projector(z_cat)                            # (V*B, P, T')
 
@@ -1611,11 +1700,19 @@ def main() -> None:
                         jepa_local_mask = wave_masks[..., :t_frames].to(
                             device=device, dtype=torch.float32
                         )
+                    if jepa_local_mask is not None and valid_frame_mask_b is not None:
+                        jepa_local_mask = (
+                            jepa_local_mask.view(num_locals, B, t_frames)
+                            * valid_frame_mask_b.unsqueeze(0).to(dtype=torch.float32)
+                        ).view(n_local, t_frames)
 
                 if cfg.loss.jepa.target_source == "frontend":
-                    raw_enc = model.encoder.module if is_dist else model.encoder
-                    h0_proj = raw_enc.in_proj(h0_cat[:g])
-                    p_jepa_cat = torch.cat((model.projector(h0_proj), p_cat[g:]), dim=0)
+                    if model.target_projector is None:
+                        raise ValueError(
+                            "model.target_projector.enabled must be True when loss.jepa.target_source='frontend'"
+                        )
+                    p_target = model.target_projector(h0_cat[:g])
+                    p_jepa_cat = torch.cat((p_target, p_cat[g:]), dim=0)
                 else:
                     p_jepa_cat = p_cat
                 l_jepa = _global_local_jepa_loss(
@@ -1625,20 +1722,24 @@ def main() -> None:
                     stop_grad_target=jepa_stop_grad,
                     masked_only=jepa_masked_only,
                     local_mask=jepa_local_mask,
+                    valid_mask=valid_frame_mask_b,
                     loss_type=cfg.loss.jepa.loss_type,
                     infonce_temp=cfg.loss.jepa.infonce_temp,
+                    infonce_min_neg_lag=cfg.loss.jepa.infonce_min_neg_lag,
+                    infonce_masked_negatives_only=cfg.loss.jepa.infonce_masked_negatives_only,
                 )
 
-                # ---- Gaussianisation loss (on projector output) ---------------
-                D_lat = p_cat.size(1)
+                # ---- Gaussianisation loss (on projector / target_projector output) ----
+                p_reg_all = p_jepa_cat
+                D_lat = p_reg_all.size(1)
                 if reg_type == "sigreg":
-                    p_sig_src = p_cat[:g] if sigreg_global_only else p_cat
+                    p_sig_src = p_reg_all[:g] if sigreg_global_only else p_reg_all
                     sig_flat = p_sig_src.permute(2, 0, 1).reshape(-1, D_lat)
                     sig_global = _gather_with_grad(sig_flat, world_size, rank)
-                    l_reg = reg(sig_global, step=step)
+                    l_reg = reg(sig_global, step=step * grad_accum + micro_idx)
                     reg_stats = {"l_sig": l_reg.detach()}
                 else:  # visreg
-                    p_vis_src = p_cat[:g] if visreg_global_only else p_cat
+                    p_vis_src = p_reg_all[:g] if visreg_global_only else p_reg_all
                     n_vis_views = num_globals if visreg_global_only else num_views
                     sig_flat = p_vis_src.permute(2, 0, 1).reshape(-1, D_lat)
                     p_bvtp = p_vis_src.view(n_vis_views, B, D_lat, -1).permute(1, 0, 3, 2).contiguous()
@@ -1651,12 +1752,6 @@ def main() -> None:
                         vis_frame_pop = p_global_bvtp.permute(1, 2, 0, 3).reshape(
                             n_vis_views * t_steps, b_global, D_lat
                         )
-                    elif visreg_mode == "within_clip":
-                        # Within-clip p(z|clip): each utterance's T frames form
-                        # their own isotropic population (strips static speaker/room).
-                        vis_frame_pop = p_global_bvtp.reshape(
-                            b_global * n_vis_views, t_steps, D_lat
-                        )
                     else:
                         # Full Marginal p(z) across all (B_global * V * T) tokens:
                         # ensures N_pop >> D_lat so high-D rank collapse cannot hide.
@@ -1668,6 +1763,14 @@ def main() -> None:
                         "visreg/frame_loss": l_reg_frame.detach(),
                         **visreg_stats,
                     }
+                    if visreg_cross_utt_var_w > 0.0 and b_global >= 2:
+                        std_b = (
+                            p_global_bvtp.float().var(dim=0, unbiased=False) + 1.0e-6
+                        ).sqrt()
+                        l_cross_utt_var = F.relu(1.0 - std_b).pow(2).mean()
+                        l_reg = l_reg + visreg_cross_utt_var_w * l_cross_utt_var
+                        reg_stats["visreg/cross_utt_var_loss"] = l_cross_utt_var.detach()
+                        reg_stats["l_vis"] = l_reg.detach()
                     if visreg_utt_w > 0.0:
                         # Scale-free utterance-mean VISReg (center + shape only):
                         # enforcing Var_b(mean_t p) = 1 alongside Var_b(p_t) = 1 would
@@ -1689,14 +1792,14 @@ def main() -> None:
                             vis_diff_pop = p_diff.permute(1, 2, 0, 3).reshape(
                                 n_vis_views * (t_steps - lag), b_global, D_lat
                             )
-                        elif visreg_mode == "within_clip":
-                            vis_diff_pop = p_diff.reshape(
-                                b_global * n_vis_views, t_steps - lag, D_lat
-                            )
                         else:
                             vis_diff_pop = p_diff.reshape(1, -1, D_lat)
                         diff_center, diff_scale, diff_shape = reg.terms(vis_diff_pop)
-                        l_reg_diff = diff_scale + diff_shape + diff_center
+                        l_reg_diff = (
+                            diff_scale
+                            + visreg_temp_diff_shape_w * diff_shape
+                            + diff_center
+                        )
                         l_reg = l_reg + visreg_temp_diff_w * l_reg_diff
                         reg_stats["visreg/temp_diff_loss"] = l_reg_diff.detach()
                         reg_stats["l_vis"] = l_reg.detach()
@@ -1824,6 +1927,7 @@ def main() -> None:
                     + reg_w * reg_scale * l_reg
                     + adv_w * lam_adv * l_adv
                     + fm_w * l_fm
+                    + 0.0 * p_jepa_cat.sum()
                 )
                 loss = loss / grad_accum
 
@@ -2193,10 +2297,10 @@ def main() -> None:
                 # by VISReg for the boundary update (all sampled views/frames).
                 p32 = _all_gather_batch(sig_flat.detach().float(), world_size)
                 p_utt = _all_gather_batch(
-                    p_cat[:B].detach().float().mean(dim=2), world_size
+                    p_reg_all[:B].detach().float().mean(dim=2), world_size
                 )
                 p_g0_btp = _all_gather_batch(
-                    p_cat[:B].detach().float().permute(0, 2, 1).contiguous(), world_size
+                    p_reg_all[:B].detach().float().permute(0, 2, 1).contiguous(), world_size
                 )
             model.train()
 

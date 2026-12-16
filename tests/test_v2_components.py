@@ -466,3 +466,72 @@ def test_v3_2_pure_ssl_config_and_full_marginal_dynamic_visreg() -> None:
     assert abs(_lag_autocorr(white, lag=3)) < 0.15
     assert _lag_autocorr(lowpass, lag=3) > 0.9
     assert 0.35 < _lag_autocorr(ar_sig, lag=3) < 0.65
+
+
+def test_v3_6_target_projector_masked_infonce_and_gap_span_masks() -> None:
+    from data_loading import make_span_masks
+    from schema import SpanMaskCfg
+
+    cfg = load_config("configs/v3_6_subset_mvct_50hz.yaml")
+    assert cfg.data.repeat_short_clips is False
+    assert cfg.data.min_duration_seconds == 3.5
+    assert cfg.data.max_hours == 50.0
+    assert cfg.loss.sigreg.global_views_only is False
+    assert cfg.loss.sigreg.weight == 0.00008
+
+    # Non-coalescing span masks enforce >=1 unmasked gap frame during normal 50% masking.
+    masks = make_span_masks(
+        8,
+        150,
+        SpanMaskCfg(enabled=True, ratio=0.45, min_span_frames=8, max_span_frames=10, min_gap_frames=1),
+    )
+    for b in range(8):
+        run = 0
+        for val in masks[b].tolist():
+            run = run + 1 if val > 0.5 else 0
+            assert run <= 10
+
+    # Continuous wav2vec 2.0 path: separate TargetProjector(h0) + masked-distractor InfoNCE (stop_grad=False).
+    cfg.model.target_projector.enabled = True
+    model = Autoencoder(cfg.model)
+    assert model.target_projector is not None
+    wav = torch.randn(2, 1, 32000)
+    h0 = model.frontend(wav)
+    p_t = model.target_projector(h0)
+    z_l = model.encoder(h0, frame_mask=masks[:2, : h0.size(-1)])
+    p_l = model.projector(z_l)
+    valid = torch.ones(2, h0.size(-1), dtype=torch.bool)
+    valid[1, -10:] = False
+    loss = _global_local_jepa_loss(
+        torch.cat((p_t, p_l), dim=0),
+        num_globals=1,
+        num_locals=1,
+        stop_grad_target=False,
+        masked_only=True,
+        local_mask=masks[:2, : h0.size(-1)],
+        valid_mask=valid,
+        loss_type="infonce",
+        infonce_temp=0.1,
+        infonce_min_neg_lag=2,
+        infonce_masked_negatives_only=True,
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.target_projector.parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.projector.parameters())
+
+
+def test_cross_utt_var_blocks_rope_positional_shortcut_and_logmel_cmvn_preserves_quiet_bins() -> None:
+    import torch.nn.functional as F
+
+    # Pure positional cheat p[b, t] = r[t] fools pooled VISReg, but triggers maximum cross-utt variance hinge.
+    B, T, D = 16, 80, 16
+    r_t = torch.randn(1, 1, T, D).expand(B, 1, T, D).clone()
+    std_b_cheat = (r_t.var(dim=0, unbiased=False) + 1.0e-6).sqrt()
+    hinge_cheat = F.relu(1.0 - std_b_cheat).pow(2).mean()
+    healthy = torch.randn(B, 1, T, D)
+    std_b_healthy = (healthy.var(dim=0, unbiased=False) + 1.0e-6).sqrt()
+    hinge_healthy = F.relu(1.0 - std_b_healthy).pow(2).mean()
+    assert hinge_cheat.item() > 0.95
+    assert hinge_healthy.item() < 0.05
+

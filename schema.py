@@ -45,6 +45,8 @@ class DataCfg(_Base):
     prefetch_factor: int = 2
     shuffle_buffer_mb: int = Field(512, ge=1)
     repeat_short_clips: bool = False
+    min_duration_seconds: float = Field(0.0, ge=0.0)
+    max_hours: float = Field(0.0, ge=0.0)
 
     @model_validator(mode="after")
     def validate_backend(self) -> "DataCfg":
@@ -73,6 +75,7 @@ class SpanMaskCfg(_Base):
     ratio: float = Field(0.25, ge=0.0, le=1.0)
     min_span_frames: int = Field(2, ge=1)
     max_span_frames: int = Field(8, ge=1)
+    min_gap_frames: int = Field(1, ge=0)
 
     @model_validator(mode="after")
     def validate_span_range(self) -> "SpanMaskCfg":
@@ -220,6 +223,11 @@ class ProjectorCfg(_Base):
     n_hidden_layers: int = 2
 
 
+class TargetProjectorCfg(_Base):
+    enabled: bool = False
+    output_dim: int | None = Field(default=None, ge=1)
+
+
 class PredictorCfg(_Base):
     enabled: bool = False
     d_model: int = Field(256, ge=1)
@@ -240,6 +248,7 @@ class ModelCfg(_Base):
     encoder: EncoderCfg = Field(default_factory=EncoderCfg)
     decoder: DecoderCfg = Field(default_factory=DecoderCfg)
     projector: ProjectorCfg = Field(default_factory=ProjectorCfg)
+    target_projector: TargetProjectorCfg = Field(default_factory=TargetProjectorCfg)
     predictor: PredictorCfg = Field(default_factory=PredictorCfg)
 
 
@@ -278,6 +287,8 @@ class JEPACfg(_Base):
     masked_only: bool = False
     loss_type: Literal["mse", "infonce"] = "mse"
     infonce_temp: float = Field(0.1, gt=0.0)
+    infonce_min_neg_lag: int = Field(2, ge=0)
+    infonce_masked_negatives_only: bool = True
     target_source: Literal["encoder", "frontend"] = "encoder"
 
 
@@ -298,10 +309,12 @@ class SIGRegCfg(_Base):
 class VISRegCfg(_Base):
     weight: float = 0.05
     num_projections: int = Field(256, ge=1)
-    mode: Literal["pooled", "per_timestep", "within_clip"] = "pooled"
+    mode: Literal["pooled", "per_timestep"] = "pooled"
     utt_weight: float = Field(0.0, ge=0.0)
+    cross_utt_var_weight: float = Field(0.0, ge=0.0)
     temp_diff_weight: float = Field(0.0, ge=0.0)
     temp_diff_lag: int = Field(5, ge=1)
+    temp_diff_shape_weight: float = Field(0.0, ge=0.0)
     global_views_only: bool = False
 
 

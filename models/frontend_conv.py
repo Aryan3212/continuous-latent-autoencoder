@@ -58,7 +58,9 @@ class LogMelFrontend(nn.Module):
 
     Matches GLaS-JEPA (25 ms window, 5 ms hop -> 200 Hz Mel, stride-4 Conv -> exact 50 Hz)
     while preserving relative utterance loudness by default (``mel_cmvn=False``) so the
-    downstream Vocos decoder can synthesize matched-loudness waveforms.
+    downstream Vocos decoder can synthesize matched-loudness waveforms. When
+    ``mel_cmvn=True``, subtracts per-bin mean (channel/EQ tilt) and divides by the
+    utterance-global scalar std to avoid amplifying silent high-frequency bins.
     """
 
     def __init__(self, cfg: FrontendCfg):
@@ -94,8 +96,9 @@ class LogMelFrontend(nn.Module):
             h = torch.log(mel.clamp_min(0.0) + self.mel_eps)
             if self.cmvn:
                 mean = h.mean(dim=-1, keepdim=True)
-                std = h.std(dim=-1, keepdim=True, unbiased=False).clamp_min(1.0e-5)
-                h = (h - mean) / std
+                h_centered = h - mean
+                std = h_centered.std(dim=(-2, -1), keepdim=True, unbiased=False).clamp_min(1.0e-5)
+                h = h_centered / std
             else:
                 h = (h + 5.0) * 0.25
         return self.net(h.to(dtype=x.dtype))

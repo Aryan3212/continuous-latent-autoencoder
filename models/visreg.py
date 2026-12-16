@@ -36,7 +36,7 @@ class VISReg(nn.Module):
         self.K = cfg.num_projections
         self._target_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
 
-    def _get_target(self, B: int, device, dtype) -> torch.Tensor:
+    def _get_target(self, B: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         key = (int(B), device)
         target = self._target_cache.get(key)
         if target is None:

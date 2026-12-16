@@ -25,7 +25,9 @@ top-level state-dict prefixes:
     padding with zero frame-grid drift.
   - `frontend_type: logmel` (`LogMelFrontend`, v3 GLaS-JEPA): FP32 80-bin
     Log-Mel (`25 ms` win, `5 ms` hop → 200 Hz, fixed scaling preserving loudness
-    for Vocos when `mel_cmvn: false`) + exact-padded strided Conv1d subsampler
+    for Vocos when `mel_cmvn: false`; per-bin mean subtraction + utterance-global
+    scalar std when `mel_cmvn: true` so quiet high-frequency bins are not amplified)
+    + exact-padded strided Conv1d subsampler
     (`mel_hop_length * prod(strides) = total_stride`, e.g., `80 * 4 = 320` →
     exact 50 Hz).
   `FrontendCfg.total_stride` gives exact samples per encoder frame for both.
@@ -38,6 +40,11 @@ top-level state-dict prefixes:
 - `projector` — `Projector`, `(B, D, T') → (B, P, T')`; per-frame MLP (or pure
   linear projection when `n_hidden_layers: 0`) for JEPA/Gaussianisation. The
   decoder and probes consume `z`.
+- `target_projector` *(optional, `model.target_projector.enabled: true`)* —
+  `TargetProjector` (`models/autoencoder.py`), `(B, C, T') → (B, P, T')`;
+  per-frame `LayerNorm(C) + Linear(C, P)` mapping uncontextualized frontend `h0`
+  into target loss space when `loss.jepa.target_source: frontend` (DDP-wrapped
+  independently of `projector`).
 - `predictor` *(optional, `model.predictor.enabled: true`)* — `LatentPredictor`
   (`models/predictor.py`), `(B, D, T') → (B, P, T')`; lightweight Pre-LN RoPE
   Transformer predictor mapping masked local encoder latents to target
@@ -96,11 +103,18 @@ Conceptual generator objective:
 with `N_pop >> P` avoiding finite-batch rank blindness) or Time-conditional
 `per_timestep` (`(V_vis*T', B_global, P)` across independent utterances), both
 with unit-RMS-normalized cached quantile targets, `global_views_only: true` to
-regularize unmasked global views only, optional `temp_diff_weight` /
-`temp_diff_lag` VISReg on `(p_{b,t+lag} - p_{b,t})` (enforcing `rho(lag) = 0.5`
-to penalize both white-noise and low-pass/static-speaker collapse), plus
+regularize unmasked global views only, optional 1D coordinate-wise
+`cross_utt_var_weight` hinge across independent utterances at each `(view, t, d)`
+(blocking RoPE positional shortcuts in `pooled` mode without `B < P` rank blindness),
+optional `temp_diff_weight` / `temp_diff_lag` / `temp_diff_shape_weight` VISReg
+on `(p_{b,t+lag} - p_{b,t})` (enforcing `rho(lag) = 0.5` via `scale + center`
+by default without Gaussian-smoothing heavy-tailed consonant jumps), plus
 optional scale-free `utt_weight`-weighted center+shape utterance-mean VISReg
 on `(V_vis, B_global, P)` (default `0.0` in v2/v3 to avoid temporal smoothing).
+`loss.jepa.loss_type: infonce` supports continuous in-utterance Frame InfoNCE
+with `infonce_min_neg_lag` (excluding overlapping-receptive-field neighbor frames
+from distractors), `infonce_masked_negatives_only` (wav2vec 2.0 masked-position
+distractors), and valid-frame padding exclusion.
 Logging also records empirical 60 ms (`lag=3`) autocorrelations
 (`latent/z/lag3_corr`, `projector/p/lag3_corr`) alongside effective rank.
 `optim.separate_decoder_optim: true` gives `decoder` its own AdamW optimizer
@@ -172,9 +186,10 @@ Full configs: `large_2kh.yaml`, `large_2kh_packed.yaml`,
 `large_2kh_packed_25k.yaml`, `colab_10k_v2.yaml` (50 Hz LayerNorm Conformer
 + `TransformerVocosDecoder` + per-timestep FP32 VISReg + separate decoder
 optimizer), `v3_glasjepa_50hz.yaml` (50 Hz Log-Mel GLaS-JEPA / unified Vocos),
-and `v3_2_pure_ssl_50hz.yaml` (pure continuous Stage-1 SSL with `mel_cmvn: true`,
-80–200 ms `[MASK]` spans, Full Marginal + 60 ms Dynamic VISReg default /
-exact-ratio Goldilocks SIGReg override; paired with `kaggle_train_v2.ipynb`).
+`v3_2_pure_ssl_50hz.yaml`, `v3_3_clean_2loss_50hz.yaml`, and
+`v3_6_subset_mvct_50hz.yaml` (clean 50h zero-repeat `min_duration_seconds: 3.5`,
+`segment_seconds: 4.0` MVCT Stage-1 SSL benchmark for faithful GLaS-JEPA and
+continuous wav2vec 2.0 reproductions; paired with `kaggle_train_v2.ipynb`).
 `large_2kh_packed.yaml` inherits from `large_2kh.yaml` with only
 packed-data loader overrides.
 `large_2kh_packed_25k.yaml` is the packed base configuration with only the
@@ -196,8 +211,10 @@ require `audio_filepath`, paths resolve per manifest against its directory or
 its parent for `<root>/manifests/`, audio is loaded via `soundfile` (with
 `torchaudio.load` fallback) and resampled with torchaudio, mixed to mono, then
 cropped and padded to fixed length (or repeat-tiled when
-`data.repeat_short_clips=true` and `random_crop=True`, while preserving raw
-`orig_samples` and `valid_samples` metadata). `data.backend=tar`
+`data.repeat_short_clips=true` and `random_crop=True`, with optional
+`data.min_duration_seconds` and `data.max_hours` subset/duration filtering, while preserving raw
+`orig_samples` and `valid_samples` metadata; `make_span_masks` enforces
+`min_gap_frames` to prevent coalesced super-spans). `data.backend=tar`
 uses `PackedTarDataset`: it validates producer format v1 descriptors without
 loading `index.jsonl`, deterministically assigns whole uncompressed TAR shards
 uniquely to global `(rank, worker)` consumers, streams adjacent FLAC/JSON pairs,

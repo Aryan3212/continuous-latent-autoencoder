@@ -41,8 +41,8 @@ class SlicingUnivariateTest(nn.Module):
         super().__init__()
         self.univariate_test = univariate_test
         self.num_slices = num_slices
-        self._generator = None
-        self._generator_device = None
+        self._generator: torch.Generator | None = None
+        self._generator_device: torch.device | None = None
 
     def _get_generator(self, device: torch.device, seed: int) -> torch.Generator:
         if self._generator is None or self._generator_device != device:

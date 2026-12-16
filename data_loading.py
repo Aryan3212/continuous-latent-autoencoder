@@ -28,6 +28,22 @@ class DatasetConfig:
     segment_seconds: float = 2.0
     random_crop: bool = True
     repeat_short_clips: bool = False
+    min_duration_seconds: float = 0.0
+    max_hours: float = 0.0
+
+
+class _ShortClipSkipError(RuntimeError):
+    """Decoded clip is shorter than DatasetConfig.min_duration_seconds."""
+
+
+def _parse_positive_duration(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        dur = float(value)
+        if math.isfinite(dur) and dur > 0.0:
+            return dur
+    return None
 
 
 class PackedShardError(RuntimeError):
@@ -593,6 +609,31 @@ class AudioDataset(torch.utils.data.Dataset):
     def __init__(self, cfg: DatasetConfig):
         self.cfg = cfg
         records = _read_manifest(cfg.manifest)
+        if cfg.min_duration_seconds > 0.0:
+            min_dur = float(cfg.min_duration_seconds)
+            records = [
+                rec
+                for rec in records
+                if (dur := _parse_positive_duration(rec[0].get("duration"))) is None
+                or dur >= min_dur
+            ]
+        if cfg.max_hours > 0.0:
+            max_seconds = float(cfg.max_hours) * 3600.0
+            capped: list[tuple[dict[str, Any], pathlib.Path]] = []
+            cum_seconds = 0.0
+            has_numeric_duration = False
+            for rec in records:
+                dur = _parse_positive_duration(rec[0].get("duration"))
+                if dur is not None:
+                    has_numeric_duration = True
+                    cum_seconds += dur
+                capped.append(rec)
+                if has_numeric_duration and cum_seconds >= max_seconds:
+                    break
+            if has_numeric_duration:
+                records = capped
+        if not records:
+            raise RuntimeError("AudioDataset manifest produced no records after filtering")
         self.items = [item for item, _ in records]
         # Deduplicate manifest root strings so spawn workers don't duplicate
         # ~1M pathlib.Path objects in CPU RAM on Colab.
@@ -650,6 +691,12 @@ class AudioDataset(torch.utils.data.Dataset):
             raise RuntimeError(f"empty audio file: {path}")
         wav = self._resample(wav, int(sr))
         orig_samples = int(wav.numel())
+        if self.cfg.min_duration_seconds > 0.0:
+            min_samples = int(round(self.cfg.min_duration_seconds * self.cfg.sample_rate))
+            if orig_samples < min_samples:
+                raise _ShortClipSkipError(
+                    f"clip shorter than min_duration_seconds ({orig_samples} < {min_samples}): {path}"
+                )
         valid_samples = min(orig_samples, self.num_samples)
         if self.cfg.random_crop:
             if self.cfg.repeat_short_clips:
@@ -663,7 +710,7 @@ class AudioDataset(torch.utils.data.Dataset):
     def __getitem__(self, idx: int) -> dict[str, Any]:
         n = len(self.items)
         last_exc: Exception | None = None
-        max_tries = 8 if self.cfg.random_crop else 1
+        max_tries = 32 if (self.cfg.random_crop or self.cfg.min_duration_seconds > 0) else 1
         for attempt in range(max_tries):
             cur = (idx + attempt) % n
             try:
@@ -702,14 +749,22 @@ def make_span_masks(
     target = max(1, int(round(num_frames * cfg.ratio)))
     min_span = min(cfg.min_span_frames, num_frames)
     max_span = min(cfg.max_span_frames, num_frames)
+    gap = int(cfg.min_gap_frames)
     for b in range(batch_size):
         covered = 0
         attempts = 0
         max_attempts = max(50, target * 4)
+        gap_attempts = (max_attempts * 3) // 4
         while covered < target and attempts < max_attempts:
             span = random.randint(min_span, max_span)
             span = min(span, num_frames)
             start = random.randint(0, num_frames - span)
+            if gap > 0 and attempts < gap_attempts:
+                lo = max(0, start - gap)
+                hi = min(num_frames, start + span + gap)
+                if masks[b, lo:hi].sum().item() > 0:
+                    attempts += 1
+                    continue
             before = int(masks[b, start:start + span].sum().item())
             masks[b, start:start + span] = 1.0
             covered += span - before
