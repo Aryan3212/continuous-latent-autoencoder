@@ -37,10 +37,18 @@ class SlicingUnivariateTest(nn.Module):
     """Algorithm 1 slicing wrapper. Seeded by the training step for
     resume-reproducibility (no hidden internal counter)."""
 
-    def __init__(self, univariate_test: nn.Module, num_slices: int = 256):
+    def __init__(
+        self,
+        univariate_test: nn.Module,
+        num_slices: int = 256,
+        shuffled_marginal: bool = False,
+        group_size: int = 80,
+    ):
         super().__init__()
         self.univariate_test = univariate_test
         self.num_slices = num_slices
+        self.shuffled_marginal = bool(shuffled_marginal)
+        self.group_size = int(group_size)
         self._generator: torch.Generator | None = None
         self._generator_device: torch.device | None = None
 
@@ -69,6 +77,13 @@ class SlicingUnivariateTest(nn.Module):
                     A /= A.norm(p=2, dim=0)
 
             sliced = x32 @ A  # (N, M)
+            if self.shuffled_marginal and sliced.size(0) >= self.group_size:
+                n_groups = sliced.size(0) // self.group_size
+                n_use = n_groups * self.group_size
+                perm = torch.randperm(sliced.size(0), device=sliced.device, generator=gen)[:n_use]
+                grouped = sliced[perm].view(n_groups, self.group_size, self.num_slices)
+                stats = self.univariate_test(grouped)  # (n_groups, M)
+                return stats.mean()
             stats = self.univariate_test(sliced)  # (M,)
             return stats.mean()
 
@@ -82,6 +97,8 @@ class SIGReg(nn.Module):
         self.test = SlicingUnivariateTest(
             univariate_test=univariate,
             num_slices=cfg.num_slices,
+            shuffled_marginal=cfg.shuffled_marginal,
+            group_size=cfg.group_size,
         )
 
     def forward(self, z: torch.Tensor, step: int) -> torch.Tensor:

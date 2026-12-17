@@ -299,6 +299,8 @@ class SIGRegCfg(_Base):
     t_max: float = 5.0
     n_points: int = Field(17, ge=3)
     global_views_only: bool = False
+    shuffled_marginal: bool = False
+    group_size: int = Field(80, ge=8)
 
     @model_validator(mode="after")
     def validate_points(self) -> "SIGRegCfg":
