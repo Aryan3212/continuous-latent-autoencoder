@@ -132,7 +132,8 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
     model = Wav2Vec2ForPreTraining(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
 
-    lr_tensor = torch.tensor(float(args.lr), device=device, dtype=torch.float32)
+    lr_cpu = torch.tensor(float(args.lr), dtype=torch.float32)
+    lr_tensor = lr_cpu.to(device)
     opt = torch.optim.AdamW(
         model.parameters(), lr=lr_tensor, betas=(0.9, 0.98), eps=1e-6, weight_decay=0.01
     )
@@ -155,7 +156,8 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
         start_step = int(state.get("step", 0))
         if is_master:
             print(f"[resume] Restored step {start_step} from {ckpt_local}", flush=True)
-    lr_tensor.fill_(_cosine_lr(start_step))
+    lr_cpu.fill_(_cosine_lr(start_step))
+    lr_tensor.copy_(lr_cpu)
 
     xm.rendezvous("init_done")
 
@@ -256,7 +258,8 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
             model.set_gumbel_temperature(gumbel_temp)
 
         cur_lr = _cosine_lr(step - 1)
-        lr_tensor.fill_(cur_lr)
+        lr_cpu.fill_(cur_lr)
+        lr_tensor.copy_(lr_cpu)
 
         wav_d = wav_cpu.to(device)
         mask_d = mask_cpu.to(device)

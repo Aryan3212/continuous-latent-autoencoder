@@ -1109,8 +1109,10 @@ def _tpu_worker(local_index: int, flags: dict[str, Any]) -> None:
     completed_steps = max(
         0, step - saved_diagnostic_counters.get("amp_skipped_updates_total", 0)
     )
-    lr_tensor = torch.tensor(float(schedule_inputs.lr), device=device, dtype=torch.float32)
-    dec_lr_tensor = torch.tensor(float(dec_base_lr), device=device, dtype=torch.float32)
+    lr_cpu = torch.tensor(float(schedule_inputs.lr), dtype=torch.float32)
+    dec_lr_cpu = torch.tensor(float(dec_base_lr), dtype=torch.float32)
+    lr_tensor = lr_cpu.to(device)
+    dec_lr_tensor = dec_lr_cpu.to(device)
 
     def _cosine_lr(base: float, step_idx: int) -> float:
         ws = int(schedule_inputs.warmup_steps)
@@ -1121,8 +1123,10 @@ def _tpu_worker(local_index: int, flags: dict[str, Any]) -> None:
         prog = min(1.0, max(0.0, float(step_idx - ws) / float(max(1, ts - ws))))
         return base * (mr + (1.0 - mr) * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
-    lr_tensor.fill_(_cosine_lr(schedule_inputs.lr, completed_steps))
-    dec_lr_tensor.fill_(_cosine_lr(dec_base_lr, completed_steps))
+    lr_cpu.fill_(_cosine_lr(schedule_inputs.lr, completed_steps))
+    dec_lr_cpu.fill_(_cosine_lr(dec_base_lr, completed_steps))
+    lr_tensor.copy_(lr_cpu)
+    dec_lr_tensor.copy_(dec_lr_cpu)
     for pg in optimizer.param_groups:
         pg["lr"] = lr_tensor
     if optimizer_dec is not None:
@@ -1775,9 +1779,11 @@ def _tpu_worker(local_index: int, flags: dict[str, Any]) -> None:
 
         lr_used = _cosine_lr(schedule_inputs.lr, step)
         dec_lr_used = _cosine_lr(dec_base_lr, step) if (optimizer_dec is not None and run_decoder) else (lr_used if run_decoder else 0.0)
-        lr_tensor.fill_(lr_used)
+        lr_cpu.fill_(lr_used)
+        lr_tensor.copy_(lr_cpu)
         if optimizer_dec is not None and run_decoder:
-            dec_lr_tensor.fill_(dec_lr_used)
+            dec_lr_cpu.fill_(dec_lr_used)
+            dec_lr_tensor.copy_(dec_lr_cpu)
 
         optimizer.step()
         if optimizer_dec is not None and run_decoder:
