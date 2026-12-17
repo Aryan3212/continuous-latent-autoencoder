@@ -1,0 +1,492 @@
+"""Clean, 100% static-XLA PyTorch/XLA trainer for paper-faithful GLaS-JEPA (arXiv:2609.37798).
+
+Uses the exact Autoencoder (LogMelFrontend + 8-layer Conformer + 128-D linear projector)
+and Fig. 3b Shuffled Marginal SIGReg from the repository, stripped of heavy per-step
+diagnostic graph accumulators so XLA compiles ONCE and runs at peak TPU throughput.
+
+Includes automatic GCS checkpoint backup and streamlined offline L4 + L8 LinCER
+evaluation on the fixed unseen seed=42 dev split after step `max_steps`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torchaudio
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from config import apply_overrides, load_config
+from data_loading import make_span_masks
+from models.autoencoder import Autoencoder
+from models.sigreg import SIGReg
+
+SAMPLE_RATE = 16000
+SEG_SAMPLES = 64000  # 4.0s @ 16 kHz -> 200 frames @ 50 Hz
+
+
+def _predecode_to_mmap(data_dir: Path, mmap_path: Path, offsets_path: Path) -> None:
+    if mmap_path.exists() and offsets_path.exists():
+        print(f"[mmap] Reusing existing {mmap_path}", flush=True)
+        return
+    manifest = data_dir / "train.jsonl"
+    paths: list[str] = []
+    with manifest.open("r", encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            p = row["audio_path"]
+            paths.append(p if os.path.isabs(p) else str(data_dir / p))
+
+    print(f"[mmap] Pre-decoding {len(paths):,} MP3s in 16 threads...", flush=True)
+    t0 = time.perf_counter()
+
+    def _dec(p: str) -> np.ndarray | None:
+        try:
+            x, sr = sf.read(p, dtype="float32", always_2d=False)
+            if x.ndim > 1:
+                x = x.mean(axis=-1)
+            if sr != SAMPLE_RATE:
+                t = torch.from_numpy(x).unsqueeze(0)
+                x = torchaudio.functional.resample(t, sr, SAMPLE_RATE).squeeze(0).numpy()
+            if len(x) < 16000:
+                return None
+            return np.clip(x * 32767.0, -32768.0, 32767.0).astype(np.int16)
+        except Exception:
+            return None
+
+    chunks: list[np.ndarray] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        for arr in ex.map(_dec, paths):
+            if arr is not None:
+                chunks.append(arr)
+
+    total = sum(len(c) for c in chunks)
+    offsets = np.empty(len(chunks) + 1, dtype=np.int64)
+    offsets[0] = 0
+    mm = np.memmap(mmap_path, dtype=np.int16, mode="w+", shape=(total,))
+    pos = 0
+    for i, c in enumerate(chunks):
+        n = len(c)
+        mm[pos : pos + n] = c
+        pos += n
+        offsets[i + 1] = pos
+    mm.flush()
+    del mm
+    np.savez(offsets_path, offsets=offsets)
+    print(f"[mmap] Decoded {len(chunks):,} clips ({total * 2 / 1e9:.2f} GB) in {time.perf_counter() - t0:.1f}s.", flush=True)
+
+
+def _gcs_upload(local_path: Path, gcs_uri: str) -> None:
+    if not gcs_uri:
+        return
+    try:
+        subprocess.run(["gsutil", "-q", "cp", str(local_path), gcs_uri], check=False)
+    except Exception:
+        pass
+
+
+def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
+    import torch_xla
+    import torch_xla.core.xla_model as xm
+    import torch_xla.runtime as xr
+
+    device = torch_xla.device()
+    world_size = xr.world_size()
+    is_master = rank == 0
+
+    torch.manual_seed(42 + rank)
+    rng_np = np.random.default_rng(42 + rank)
+
+    offsets = np.load(args.offsets_path)["offsets"]
+    n_clips = len(offsets) - 1
+    mm = np.memmap(args.mmap_path, dtype=np.int16, mode="r", shape=(int(offsets[-1]),))
+
+    cfg = load_config(args.config)
+    overrides = [
+        f"run.out_dir={args.out_dir}",
+        f"run.wandb.name={args.run_id}",
+        f"train.batch_size={args.per_core_batch_size}",
+        f"train.max_steps={args.max_steps}",
+        f"optim.lr={args.lr}",
+        f"optim.scheduler.total_steps={args.max_steps}",
+        f"optim.scheduler.warmup_steps={args.warmup_steps}",
+        "loss.recon_weight=0.0",
+        "loss.wav_l1_weight=0.0",
+        "loss.jepa.sum_over_dim=true",
+        "loss.jepa.weight=0.99",
+        "loss.sigreg.weight=0.01",
+        "loss.sigreg.global_views_only=true",
+        "loss.sigreg.shuffled_marginal=true",
+        f"loss.sigreg.group_size={args.per_core_batch_size}",
+        "loss.sigreg.t_max=3.0",
+        "aug.frontend_frame_local_mask.min_span_frames=10",
+        "aug.frontend_frame_local_mask.max_span_frames=10",
+        "aug.frontend_frame_local_mask.min_gap_frames=0",
+    ]
+    cfg = apply_overrides(cfg, overrides)
+
+    model = Autoencoder(cfg.model).to(device)
+    sigreg = SIGReg(cfg.loss.sigreg).to(device)
+
+    repr_params = (
+        list(model.frontend.parameters())
+        + list(model.encoder.parameters())
+        + list(model.projector.parameters())
+    )
+    n_params = sum(p.numel() for p in repr_params)
+
+    lr_cpu = torch.tensor(float(args.lr), dtype=torch.float32)
+    lr_tensor = lr_cpu.to(device)
+    opt = torch.optim.AdamW(
+        repr_params,
+        lr=lr_tensor,
+        betas=(0.9, 0.98),
+        eps=1e-8,
+        weight_decay=float(cfg.optim.weight_decay),
+    )
+
+    def _cosine_lr(step_idx: int) -> float:
+        if step_idx < args.warmup_steps:
+            return args.lr * float(step_idx + 1) / float(max(1, args.warmup_steps))
+        prog = (step_idx - args.warmup_steps) / float(max(1, args.max_steps - args.warmup_steps))
+        return args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog))))
+
+    lr_cpu.fill_(_cosine_lr(0))
+    lr_tensor.copy_(lr_cpu)
+
+    xm.rendezvous("init_done")
+
+    wb = None
+    if is_master and os.environ.get("WANDB_API_KEY"):
+        import wandb
+
+        wb = wandb.init(
+            project="continuous-latent-ae",
+            name=args.run_id,
+            config={
+                "run_id": args.run_id,
+                "arch": "glasjepa_conformer_8l_shuf_sigreg",
+                "params": n_params,
+                "world_size": world_size,
+                "per_core_batch_size": args.per_core_batch_size,
+                "global_batch_size": args.per_core_batch_size * world_size,
+                "max_steps": args.max_steps,
+                "lr": args.lr,
+                "warmup_steps": args.warmup_steps,
+                "shuffled_marginal": True,
+                "group_size": args.per_core_batch_size,
+                "sum_over_dim": True,
+                "jepa_weight": 0.99,
+                "sigreg_weight": 0.01,
+                "t_max": 3.0,
+            },
+        )
+
+    per_bs = args.per_core_batch_size
+    global_bs = per_bs * world_size
+    t_frames = 200
+    mask_cfg = cfg.aug.frontend_frame_local_mask
+    zeros_g = torch.zeros((per_bs, t_frames), dtype=torch.float32)
+
+    if is_master:
+        print(
+            f"[tpu] world_size={world_size} | per_core_bs={per_bs} | global_bs={global_bs} | params={n_params:,}",
+            flush=True,
+        )
+
+    def _sample_batch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        idxs = rng_np.integers(0, n_clips, size=per_bs)
+        wav_np = np.zeros((per_bs, 1, SEG_SAMPLES), dtype=np.float32)
+        valid_np = np.zeros((per_bs, t_frames), dtype=np.float32)
+        for b, cid in enumerate(idxs):
+            s0, s1 = int(offsets[cid]), int(offsets[cid + 1])
+            n = s1 - s0
+            if n >= SEG_SAMPLES:
+                st = int(rng_np.integers(0, n - SEG_SAMPLES + 1))
+                seg = mm[s0 + st : s0 + st + SEG_SAMPLES].astype(np.float32) * (1.0 / 32767.0)
+                wav_np[b, 0, :] = seg
+                valid_np[b, :] = 1.0
+            else:
+                seg = mm[s0:s1].astype(np.float32) * (1.0 / 32767.0)
+                wav_np[b, 0, : len(seg)] = seg
+                vf = min(t_frames, max(1, len(seg) // 320))
+                valid_np[b, :vf] = 1.0
+        local_m = make_span_masks(per_bs, t_frames, mask_cfg)  # (B, 200) float32
+        enc_m = torch.cat((zeros_g, local_m), dim=0)  # (2B, 200)
+        return torch.from_numpy(wav_np), enc_m, torch.from_numpy(valid_np)
+
+    model.train()
+    t_log = time.perf_counter()
+    acc_loss = torch.zeros((), device=device)
+    acc_jepa = torch.zeros((), device=device)
+    acc_sig = torch.zeros((), device=device)
+    n_acc = 0
+
+    for step in range(1, args.max_steps + 1):
+        wav_cpu, enc_mask_cpu, valid_cpu = _sample_batch()
+        cur_lr = _cosine_lr(step - 1)
+        lr_cpu.fill_(cur_lr)
+        lr_tensor.copy_(lr_cpu)
+
+        wav_d = wav_cpu.to(device)
+        enc_mask_d = enc_mask_cpu.to(device)
+        valid_d = valid_cpu.to(device)
+
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("xla", dtype=torch.bfloat16):
+            wav_cat = torch.cat((wav_d, wav_d), dim=0)
+            h0_cat = model.frontend(wav_cat)  # (2B, 512, 200)
+            z_cat = model.encoder(h0_cat, frame_mask=enc_mask_d)  # (2B, 384, 200)
+            p_cat = model.projector(z_cat)  # (2B, 128, 200)
+
+        with torch.amp.autocast("xla", enabled=False):
+            p32 = p_cat.float()
+            p_g = p32[:per_bs]  # (B, 128, 200)
+            p_l = p32[per_bs:]  # (B, 128, 200)
+
+            # Exact GLaS-JEPA Eq. 1: sum over D=128 on masked valid frames, stop_grad target
+            mask_l = enc_mask_d[per_bs:] * valid_d  # (B, 200)
+            diff_sq = (p_l - p_g.detach()).square().sum(dim=1)  # (B, 200)
+            l_jepa = (diff_sq * mask_l).sum() / mask_l.sum().clamp_min(1.0)
+
+            # Exact GLaS-JEPA Fig. 3b: Shuffled Marginal SIGReg on global views only
+            sig_flat = p_g.permute(2, 0, 1).reshape(-1, p_g.size(1))  # (200*B, 128)
+            l_sig = sigreg(sig_flat, step=step)
+
+            loss = 0.99 * l_jepa + 0.01 * l_sig
+
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(repr_params, 4.0)
+        xm.optimizer_step(opt, barrier=False)
+
+        acc_loss = acc_loss + loss.detach().float()
+        acc_jepa = acc_jepa + l_jepa.detach().float()
+        acc_sig = acc_sig + l_sig.detach().float()
+        n_acc += 1
+        torch_xla.sync()
+
+        if step in (1, 2, 10) or step % 50 == 0 or step == args.max_steps:
+            l_val = float(acc_loss.item()) / max(1, n_acc)
+            j_val = float(acc_jepa.item()) / max(1, n_acc)
+            s_val = float(acc_sig.item()) / max(1, n_acc)
+            acc_loss = torch.zeros((), device=device)
+            acc_jepa = torch.zeros((), device=device)
+            acc_sig = torch.zeros((), device=device)
+            dt = max(1e-6, time.perf_counter() - t_log)
+            sps = n_acc / dt
+            n_acc = 0
+            t_log = time.perf_counter()
+
+            # Lightweight lag3 + eff_rank diagnostic on master every 250 steps (CPU, zero XLA graph impact)
+            diag_str = ""
+            extra_wb: dict[str, float] = {}
+            if is_master and (step == 50 or step % 250 == 0 or step == args.max_steps):
+                with torch.no_grad():
+                    zg = z_cat[:per_bs].detach().float().cpu()  # (B, 384, 200)
+                    a = zg[:, :, :-3]
+                    b = zg[:, :, 3:]
+                    a = a - a.mean(dim=-1, keepdim=True)
+                    b = b - b.mean(dim=-1, keepdim=True)
+                    lag3 = float(((a * b).sum(dim=-1) / (a.norm(dim=-1) * b.norm(dim=-1)).clamp_min(1e-6)).mean().item())
+                    zf = zg.permute(0, 2, 1).reshape(-1, zg.size(1))[:2048]
+                    zf = zf - zf.mean(dim=0, keepdim=True)
+                    svals = torch.linalg.svdvals(zf)
+                    eigs = (svals.square() / max(1, zf.size(0) - 1)).clamp_min(1e-12)
+                    eff_rank = float((eigs.sum().square() / eigs.square().sum()).item())
+                    extra_wb["diag/lag3_corr"] = lag3
+                    extra_wb["diag/effective_rank"] = eff_rank
+                    diag_str = f" lag3={lag3:.3f} erank={eff_rank:.1f}"
+
+            if is_master:
+                if step in (1, 2, 10, 50) or step % 250 == 0 or step == args.max_steps:
+                    print(
+                        f"[step {step:5d}/{args.max_steps}] loss={l_val:.3f} jepa={j_val:.2f} "
+                        f"sig={s_val:.3f} lr={cur_lr:.2e} sps={sps:.2f}{diag_str}",
+                        flush=True,
+                    )
+                if wb is not None:
+                    wb.log(
+                        {
+                            "loss": l_val,
+                            "l_jepa": j_val,
+                            "l_sig": s_val,
+                            "lr": cur_lr,
+                            "throughput/optimizer_steps_per_second": sps,
+                            "resource/source_audio_hours_processed": step * global_bs * 4.0 / 3600.0,
+                            **extra_wb,
+                        },
+                        step=step,
+                    )
+
+        if step % args.save_every == 0 or step == args.max_steps:
+            xm.rendezvous(f"save_{step}")
+            if is_master:
+                ckpt_local = Path(args.out_dir) / "last.pt"
+                state_cpu = {
+                    "step": step,
+                    "config": cfg.model_dump(),
+                    "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                }
+                torch.save(state_cpu, ckpt_local)
+                print(f"[save] Saved {ckpt_local} @ step {step}", flush=True)
+                if args.gcs_ckpt_uri:
+                    _gcs_upload(ckpt_local, f"{args.gcs_ckpt_uri.rstrip('/')}/last.pt")
+                    if step == args.max_steps:
+                        _gcs_upload(ckpt_local, f"{args.gcs_ckpt_uri.rstrip('/')}/step_{step}.pt")
+            xm.rendezvous(f"save_done_{step}")
+
+    if is_master and wb is not None:
+        wb.finish()
+
+
+def _run_fast_eval_cpu(ckpt_path: Path, eval_cache_path: Path, run_id: str) -> dict:
+    from jiwer import cer as jiwer_cer, wer as jiwer_wer
+    from eval.eval_asr import build_charset, encode_text, greedy_decode_ctc
+
+    state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    from schema import Config
+
+    cfg = Config.model_validate(state["config"])
+    model = Autoencoder(cfg.model)
+    model.load_state_dict(state["model"])
+    model.eval()
+
+    cache = torch.load(eval_cache_path, map_location="cpu", weights_only=False)
+    tr_items, de_items = cache["tr"], cache["de"]
+    charset = build_charset([t for _, t in tr_items])
+
+    l4_buf: list[torch.Tensor] = []
+
+    def _hook(_mod, _inp, out):
+        l4_buf.append(out.detach())
+
+    handle = model.encoder.layers[3].register_forward_hook(_hook)
+
+    def _extract(items: list[tuple[torch.Tensor, str]]) -> tuple[list[torch.Tensor], list[torch.Tensor], list[str]]:
+        f4_list, f8_list, texts = [], [], []
+        with torch.no_grad():
+            for wav, txt in items:
+                x = wav.float().view(1, 1, -1)
+                l4_buf.clear()
+                h0 = model.frontend(x)
+                z8 = model.encoder(h0)  # (1, 384, T)
+                f4 = l4_buf[0].squeeze(0).to(torch.float16)  # (T, 384)
+                f8 = z8.squeeze(0).transpose(0, 1).to(torch.float16)  # (T, 384)
+                f4_list.append(f4)
+                f8_list.append(f8)
+                texts.append(txt)
+        return f4_list, f8_list, texts
+
+    print(f"[eval] Extracting L4 + L8 features for {len(tr_items)} train + {len(de_items)} dev clips...", flush=True)
+    tr_l4, tr_l8, text_tr = _extract(tr_items)
+    de_l4, de_l8, text_de = _extract(de_items)
+    handle.remove()
+
+    def _run_lin_probe(feats_tr: list[torch.Tensor], feats_de: list[torch.Tensor]) -> dict:
+        d = feats_tr[0].size(-1)
+        head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, len(charset)))
+        opt = torch.optim.AdamW(head.parameters(), lr=3e-3, weight_decay=1e-4)
+        ctc = nn.CTCLoss(blank=0, zero_infinity=True)
+        rng = np.random.default_rng(42)
+        targets_tr = [torch.tensor(encode_text(t, charset), dtype=torch.long) for t in text_tr]
+        for ep in range(25):
+            perm = rng.permutation(len(feats_tr))
+            head.train()
+            for s in range(0, len(perm), 32):
+                idx = perm[s : s + 32]
+                lens = torch.tensor([feats_tr[i].size(0) for i in idx], dtype=torch.long)
+                tmax = int(lens.max())
+                xb = torch.zeros(len(idx), tmax, d, dtype=torch.float32)
+                for b, i in enumerate(idx):
+                    xb[b, : feats_tr[i].size(0)] = feats_tr[i].float()
+                tgts = [targets_tr[i] for i in idx]
+                t_lens = torch.tensor([len(t) for t in tgts], dtype=torch.long)
+                t_cat = torch.cat(tgts)
+                lp = head(xb).float().log_softmax(dim=-1).transpose(0, 1)
+                loss = ctc(lp, t_cat, lens, t_lens)
+                if torch.isfinite(loss):
+                    opt.zero_grad()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(head.parameters(), 5.0)
+                    opt.step()
+        head.eval()
+        hyps = [""] * len(feats_de)
+        with torch.no_grad():
+            for s in range(0, len(feats_de), 32):
+                idx = list(range(s, min(s + 32, len(feats_de))))
+                lens = torch.tensor([feats_de[i].size(0) for i in idx], dtype=torch.long)
+                tmax = int(lens.max())
+                xb = torch.zeros(len(idx), tmax, d, dtype=torch.float32)
+                for b, i in enumerate(idx):
+                    xb[b, : feats_de[i].size(0)] = feats_de[i].float()
+                lp = head(xb).float().log_softmax(dim=-1)
+                for oi, h in zip(idx, greedy_decode_ctc(lp, charset, lens)):
+                    hyps[oi] = h
+        return {
+            "dev_cer": round(float(jiwer_cer(text_de, hyps)), 4),
+            "dev_wer": round(float(jiwer_wer(text_de, hyps)), 4),
+            "nonempty": round(sum(1 for h in hyps if h.strip()) / len(hyps), 4),
+        }
+
+    res_l4 = _run_lin_probe(tr_l4, de_l4)
+    res_l8 = _run_lin_probe(tr_l8, de_l8)
+    print(f"[eval] {run_id} L4 LinCER = {res_l4['dev_cer']:.4f} (nonempty={res_l4['nonempty']:.2f})", flush=True)
+    print(f"[eval] {run_id} L8 LinCER = {res_l8['dev_cer']:.4f} (nonempty={res_l8['nonempty']:.2f})", flush=True)
+    return {"run_id": run_id, "step": int(state.get("step", -1)), "linear_L4": res_l4, "linear_L8": res_l8}
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--config", default="configs/v3_6_subset_mvct_50hz.yaml")
+    p.add_argument("--run-id", default="v3_8-glasjepa-shuf-tpu-15k")
+    p.add_argument("--data-dir", default="/tmp/50h_v3_6")
+    p.add_argument("--out-dir", default="/tmp/runs/v3_8-glasjepa-shuf-tpu-15k")
+    p.add_argument("--eval-cache", default="/tmp/seed42_3400.pt")
+    p.add_argument("--gcs-ckpt-uri", default="")
+    p.add_argument("--max-steps", type=int, default=15000)
+    p.add_argument("--per-core-batch-size", type=int, default=64)
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--warmup-steps", type=int, default=2000)
+    p.add_argument("--save-every", type=int, default=3000)
+    p.add_argument("--eval-only", action="store_true")
+    args = p.parse_args()
+
+    Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+    args.mmap_path = str(Path(args.data_dir) / "train_pcm16.mmap")
+    args.offsets_path = str(Path(args.data_dir) / "train_pcm16_offsets.npz")
+
+    if not args.eval_only:
+        _predecode_to_mmap(Path(args.data_dir), Path(args.mmap_path), Path(args.offsets_path))
+        import torch_xla.distributed.xla_multiprocessing as xmp
+
+        xmp.spawn(_tpu_worker, args=(args,), start_method="spawn")
+
+    if Path(args.eval_cache).exists() and (Path(args.out_dir) / "last.pt").exists():
+        if not args.eval_only:
+            subprocess.check_call(
+                [sys.executable, __file__, "--eval-only", "--run-id", args.run_id, "--out-dir", args.out_dir, "--eval-cache", args.eval_cache]
+            )
+        else:
+            res = _run_fast_eval_cpu(Path(args.out_dir) / "last.pt", Path(args.eval_cache), args.run_id)
+            out_json = Path(args.out_dir) / "eval_summary.json"
+            out_json.write_text(json.dumps(res, indent=2), encoding="utf-8")
+            print("[eval] Summary:", json.dumps(res), flush=True)
+
+
+if __name__ == "__main__":
+    main()
