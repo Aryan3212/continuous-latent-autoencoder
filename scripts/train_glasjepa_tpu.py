@@ -125,10 +125,15 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
     texts: list[str] = json.loads(Path(args.texts_path).read_text(encoding="utf-8"))
 
     # Detached CPU online CTC probe (0% XLA graph impact!)
-    from eval.eval_asr import build_charset, encode_text, greedy_decode_ctc
+    from eval.common import build_charset, greedy_decode_ctc
     from jiwer import cer as jiwer_cer
 
     probe_charset = build_charset(texts[:20000])
+    probe_vocab = {c: i for i, c in enumerate(probe_charset)}
+
+    def _encode_text(t: str) -> list[int]:
+        return [probe_vocab[c] for c in t.lower() if c in probe_vocab]
+
     probe_head = nn.Sequential(nn.LayerNorm(384), nn.Linear(384, len(probe_charset)))
     probe_opt = torch.optim.AdamW(probe_head.parameters(), lr=3e-3, weight_decay=1e-4)
     probe_ctc = nn.CTCLoss(blank=0, zero_infinity=True)
@@ -326,7 +331,7 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
                 if keep:
                     xb = zg[keep].transpose(1, 2).contiguous()  # (K, 200, 384)
                     in_lens = valid_cpu[keep].sum(dim=-1).long().clamp_min(1)
-                    tgts = [torch.tensor(encode_text(batch_texts[i], probe_charset), dtype=torch.long) for i in keep]
+                    tgts = [torch.tensor(_encode_text(batch_texts[i]), dtype=torch.long) for i in keep]
                     t_lens = torch.tensor([len(t) for t in tgts], dtype=torch.long)
                     valid_k = [j for j, tl in enumerate(t_lens.tolist()) if 0 < tl < int(in_lens[j])]
                     if valid_k:
@@ -345,7 +350,7 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
                             extra_wb["probe/online_ctc_loss"] = float(p_loss.item())
                             if step == 50 or step % 250 == 0 or step == args.max_steps:
                                 refs = [batch_texts[keep[j]] for j in valid_k]
-                                hyps = greedy_decode_ctc(lp.detach(), probe_charset, in_v)
+                                hyps = greedy_decode_ctc(lp.detach(), probe_charset, in_v.tolist())
                                 p_cer = float(jiwer_cer(refs, hyps))
                                 extra_wb["probe/online_cer"] = p_cer
                                 diag_str += f" ctc={float(p_loss.item()):.2f} pCER={p_cer:.3f}"
@@ -409,7 +414,7 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
 
 def _run_fast_eval_cpu(ckpt_path: Path, eval_cache_path: Path, run_id: str) -> dict:
     from jiwer import cer as jiwer_cer, wer as jiwer_wer
-    from eval.eval_asr import build_charset, encode_text, greedy_decode_ctc
+    from eval.common import build_charset, greedy_decode_ctc
 
     state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     from schema import Config
@@ -422,6 +427,7 @@ def _run_fast_eval_cpu(ckpt_path: Path, eval_cache_path: Path, run_id: str) -> d
     cache = torch.load(eval_cache_path, map_location="cpu", weights_only=False)
     tr_items, de_items = cache["tr"], cache["de"]
     charset = build_charset([t for _, t in tr_items])
+    vocab = {c: i for i, c in enumerate(charset)}
 
     l4_buf: list[torch.Tensor] = []
 
@@ -456,7 +462,7 @@ def _run_fast_eval_cpu(ckpt_path: Path, eval_cache_path: Path, run_id: str) -> d
         opt = torch.optim.AdamW(head.parameters(), lr=3e-3, weight_decay=1e-4)
         ctc = nn.CTCLoss(blank=0, zero_infinity=True)
         rng = np.random.default_rng(42)
-        targets_tr = [torch.tensor(encode_text(t, charset), dtype=torch.long) for t in text_tr]
+        targets_tr = [torch.tensor([vocab[c] for c in t.lower() if c in vocab], dtype=torch.long) for t in text_tr]
         for ep in range(25):
             perm = rng.permutation(len(feats_tr))
             head.train()
@@ -488,7 +494,7 @@ def _run_fast_eval_cpu(ckpt_path: Path, eval_cache_path: Path, run_id: str) -> d
                 for b, i in enumerate(idx):
                     xb[b, : feats_de[i].size(0)] = feats_de[i].float()
                 lp = head(xb).float().log_softmax(dim=-1)
-                for oi, h in zip(idx, greedy_decode_ctc(lp, charset, lens)):
+                for oi, h in zip(idx, greedy_decode_ctc(lp, charset, lens.tolist())):
                     hyps[oi] = h
         return {
             "dev_cer": round(float(jiwer_cer(text_de, hyps)), 4),
