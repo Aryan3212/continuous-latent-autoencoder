@@ -1109,26 +1109,25 @@ def _tpu_worker(local_index: int, flags: dict[str, Any]) -> None:
     completed_steps = max(
         0, step - saved_diagnostic_counters.get("amp_skipped_updates_total", 0)
     )
-    scheduler = _build_scheduler(
-        optimizer,
-        base_lr=schedule_inputs.lr,
-        warmup_steps=schedule_inputs.warmup_steps,
-        total_steps=schedule_inputs.total_steps,
-        min_lr_ratio=schedule_inputs.min_lr_ratio,
-        completed_steps=completed_steps,
-    )
-    scheduler_dec = (
-        _build_scheduler(
-            optimizer_dec,
-            base_lr=dec_base_lr,
-            warmup_steps=schedule_inputs.warmup_steps,
-            total_steps=schedule_inputs.total_steps,
-            min_lr_ratio=schedule_inputs.min_lr_ratio,
-            completed_steps=completed_steps,
-        )
-        if optimizer_dec is not None
-        else None
-    )
+    lr_tensor = torch.tensor(float(schedule_inputs.lr), device=device, dtype=torch.float32)
+    dec_lr_tensor = torch.tensor(float(dec_base_lr), device=device, dtype=torch.float32)
+
+    def _cosine_lr(base: float, step_idx: int) -> float:
+        ws = int(schedule_inputs.warmup_steps)
+        ts = max(1, int(schedule_inputs.total_steps))
+        mr = float(schedule_inputs.min_lr_ratio)
+        if ws > 0 and step_idx < ws:
+            return base * float(step_idx + 1) / float(ws)
+        prog = min(1.0, max(0.0, float(step_idx - ws) / float(max(1, ts - ws))))
+        return base * (mr + (1.0 - mr) * 0.5 * (1.0 + math.cos(math.pi * prog)))
+
+    lr_tensor.fill_(_cosine_lr(schedule_inputs.lr, completed_steps))
+    dec_lr_tensor.fill_(_cosine_lr(dec_base_lr, completed_steps))
+    for pg in optimizer.param_groups:
+        pg["lr"] = lr_tensor
+    if optimizer_dec is not None:
+        for pg in optimizer_dec.param_groups:
+            pg["lr"] = dec_lr_tensor
 
     captured_mid: list[torch.Tensor] = []
     if want_mid_probe and mid_layer_idx is not None:
@@ -1480,6 +1479,7 @@ def _tpu_worker(local_index: int, flags: dict[str, Any]) -> None:
                     infonce_temp=cfg.loss.jepa.infonce_temp,
                     infonce_min_neg_lag=cfg.loss.jepa.infonce_min_neg_lag,
                     infonce_masked_negatives_only=cfg.loss.jepa.infonce_masked_negatives_only,
+                    sum_over_dim=cfg.loss.jepa.sum_over_dim,
                 )
 
                 p_reg_all = p_jepa_fp32
@@ -1773,12 +1773,11 @@ def _tpu_worker(local_index: int, flags: dict[str, Any]) -> None:
         elif grad_clip and grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(active_params, grad_clip)
 
-        lr_used = float(optimizer.param_groups[0]["lr"])
-        dec_lr_used = (
-            float(optimizer_dec.param_groups[0]["lr"])
-            if optimizer_dec is not None
-            else (lr_used if run_decoder else 0.0)
-        )
+        lr_used = _cosine_lr(schedule_inputs.lr, step)
+        dec_lr_used = _cosine_lr(dec_base_lr, step) if (optimizer_dec is not None and run_decoder) else (lr_used if run_decoder else 0.0)
+        lr_tensor.fill_(lr_used)
+        if optimizer_dec is not None and run_decoder:
+            dec_lr_tensor.fill_(dec_lr_used)
 
         optimizer.step()
         if optimizer_dec is not None and run_decoder:
@@ -1799,9 +1798,6 @@ def _tpu_worker(local_index: int, flags: dict[str, Any]) -> None:
 
         step += 1
         interval_optimizer_steps += 1
-        scheduler.step()
-        if scheduler_dec is not None:
-            scheduler_dec.step()
 
         # Flush the entire forward + backward + all_reduce + clip + AdamW step graph!
         _xla_sync(torch_xla, xm)

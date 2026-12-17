@@ -132,17 +132,16 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
     model = Wav2Vec2ForPreTraining(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
 
+    lr_tensor = torch.tensor(float(args.lr), device=device, dtype=torch.float32)
     opt = torch.optim.AdamW(
-        model.parameters(), lr=args.lr, betas=(0.9, 0.98), eps=1e-6, weight_decay=0.01
+        model.parameters(), lr=lr_tensor, betas=(0.9, 0.98), eps=1e-6, weight_decay=0.01
     )
 
-    def lr_lambda(step: int) -> float:
-        if step < args.warmup_steps:
-            return float(step + 1) / float(max(1, args.warmup_steps))
-        prog = (step - args.warmup_steps) / float(max(1, args.max_steps - args.warmup_steps))
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
-
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+    def _cosine_lr(step_idx: int) -> float:
+        if step_idx < args.warmup_steps:
+            return args.lr * float(step_idx + 1) / float(max(1, args.warmup_steps))
+        prog = (step_idx - args.warmup_steps) / float(max(1, args.max_steps - args.warmup_steps))
+        return args.lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog))))
 
     start_step = 0
     ckpt_local = Path(args.out_dir) / "last.pt"
@@ -151,11 +150,12 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
         model.load_state_dict(state["model"])
         if "opt" in state:
             opt.load_state_dict(state["opt"])
+            for pg in opt.param_groups:
+                pg["lr"] = lr_tensor
         start_step = int(state.get("step", 0))
-        for _ in range(start_step):
-            sched.step()
         if is_master:
             print(f"[resume] Restored step {start_step} from {ckpt_local}", flush=True)
+    lr_tensor.fill_(_cosine_lr(start_step))
 
     xm.rendezvous("init_done")
 
@@ -245,6 +245,9 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
     # Quantize gumbel_temp updates to every 1,000 steps to prevent XLA recompiles
     gumbel_temp = 2.0
     model.set_gumbel_temperature(gumbel_temp)
+    num_codevectors = cfg.num_codevector_groups * cfg.num_codevectors_per_group
+    zero_targets = torch.zeros(per_bs * seq_len, dtype=torch.long, device=device)
+    neg_inf = torch.tensor(-1e4, dtype=torch.float32, device=device)
 
     for step in range(start_step + 1, args.max_steps + 1):
         wav_cpu, mask_cpu, neg_cpu = _sample_batch()
@@ -252,29 +255,54 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
             gumbel_temp = max(0.5, 2.0 * (0.25 ** (step / float(args.max_steps))))
             model.set_gumbel_temperature(gumbel_temp)
 
+        cur_lr = _cosine_lr(step - 1)
+        lr_tensor.fill_(cur_lr)
+
         wav_d = wav_cpu.to(device)
         mask_d = mask_cpu.to(device)
         neg_d = neg_cpu.to(device)
 
         opt.zero_grad(set_to_none=True)
+        # 100% static-shape HF Wav2Vec2 forward (zero boolean indexing!) + FP32 Gumbel/InfoNCE
         with torch.amp.autocast("xla", dtype=torch.bfloat16):
-            out = model(
-                input_values=wav_d,
-                mask_time_indices=mask_d,
-                sampled_negative_indices=neg_d,
-            )
-            num_losses = mask_d.sum().float().clamp_min(1.0)
-            loss = out.loss / num_losses
+            feat = model.wav2vec2.feature_extractor(wav_d).transpose(1, 2)
+            hidden_states, extract_features = model.wav2vec2.feature_projection(feat)
+            mask_embed = model.wav2vec2.masked_spec_embed.to(hidden_states.dtype).view(1, 1, -1)
+            hidden_states = torch.where(mask_d.unsqueeze(-1), mask_embed, hidden_states)
+            enc_out = model.wav2vec2.encoder(hidden_states).last_hidden_state
+
+        with torch.amp.autocast("xla", enabled=False):
+            proj_hid = model.project_hid(enc_out.float())  # (B, T, 128)
+            feat_drop = model.dropout_features(extract_features.float())
+            quant_feat, codevector_perplexity = model.quantizer(feat_drop, mask_time_indices=None)
+            quant_feat = model.project_q(quant_feat.float())  # (B, T, 128)
+
+            flat_q = quant_feat.reshape(per_bs * seq_len, -1)
+            neg_q = flat_q[neg_d.reshape(-1)].view(per_bs, seq_len, cfg.num_negatives, -1)
+            targets = torch.cat([quant_feat.unsqueeze(2), neg_q], dim=2)  # (B, T, K+1, 128)
+            logits = torch.nn.functional.cosine_similarity(
+                proj_hid.unsqueeze(2), targets, dim=-1
+            ) / cfg.contrastive_logits_temperature
+            neg_is_pos = (quant_feat.unsqueeze(2) == neg_q).all(dim=-1)
+            logits_neg = torch.where(neg_is_pos, neg_inf, logits[:, :, 1:])
+            logits = torch.cat([logits[:, :, :1], logits_neg], dim=2)
+
+            ce = torch.nn.functional.cross_entropy(
+                logits.reshape(-1, cfg.num_negatives + 1), zero_targets, reduction="none"
+            ).view(per_bs, seq_len)
+            mask_f = mask_d.float()
+            contrastive_loss = (ce * mask_f).sum() / mask_f.sum().clamp_min(1.0)
+            diversity_loss = (num_codevectors - codevector_perplexity.float()) / float(num_codevectors)
+            loss = contrastive_loss + cfg.diversity_loss_weight * diversity_loss
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         xm.optimizer_step(opt, barrier=False)
-        sched.step()
 
         acc_loss = acc_loss + loss.detach().float()
-        acc_cl = acc_cl + (out.contrastive_loss.detach().float() / num_losses)
-        acc_dl = acc_dl + (out.diversity_loss.detach().float() / num_losses)
-        acc_perp = acc_perp + out.codevector_perplexity.detach().float()
+        acc_cl = acc_cl + contrastive_loss.detach().float()
+        acc_dl = acc_dl + diversity_loss.detach().float()
+        acc_perp = acc_perp + codevector_perplexity.detach().float()
         n_acc += 1
         torch_xla.sync()
 
@@ -301,7 +329,7 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
                     "w2v2/diversity_loss": dl_val,
                     "w2v2/codevector_perplexity": perp_val,
                     "w2v2/gumbel_temp": gumbel_temp,
-                    "lr": opt.param_groups[0]["lr"],
+                    "lr": cur_lr,
                     "throughput/optimizer_steps_per_second": sps,
                     "resource/source_audio_hours_processed": step * global_bs * 4.0 / 3600.0,
                 }

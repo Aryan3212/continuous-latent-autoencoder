@@ -80,7 +80,10 @@ class SlicingUnivariateTest(nn.Module):
             if self.shuffled_marginal and sliced.size(0) >= self.group_size:
                 n_groups = sliced.size(0) // self.group_size
                 n_use = n_groups * self.group_size
-                perm = torch.randperm(sliced.size(0), device=sliced.device, generator=gen)[:n_use]
+                if x32.device.type == "xla":
+                    perm = torch.randperm(sliced.size(0), device=cpu_dev, generator=gen)[:n_use].to(sliced.device)
+                else:
+                    perm = torch.randperm(sliced.size(0), device=sliced.device, generator=gen)[:n_use]
                 grouped = sliced[perm].view(n_groups, self.group_size, self.num_slices)
                 stats = self.univariate_test(grouped)  # (n_groups, M)
                 return stats.mean()
