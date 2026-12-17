@@ -210,6 +210,19 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
             mask_length=cfg.mask_time_length,
             min_masks=2,
         )
+        # Enforce EXACTLY 100 masked frames per utterance (50.25% of 199) so
+        # Wav2Vec2ForPreTraining's boolean indexing has 100% STATIC XLA shape!
+        target_k = 100
+        for b in range(per_bs):
+            cur = int(mask_np[b].sum())
+            if cur > target_k:
+                ones = np.flatnonzero(mask_np[b])
+                drop = rng_np.choice(ones, size=cur - target_k, replace=False)
+                mask_np[b, drop] = False
+            elif cur < target_k:
+                zeros = np.flatnonzero(~mask_np[b])
+                add = rng_np.choice(zeros, size=target_k - cur, replace=False)
+                mask_np[b, add] = True
         neg_np = _sample_negative_indices(
             features_shape=(per_bs, seq_len),
             num_negatives=cfg.num_negatives,
@@ -229,10 +242,15 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
     acc_perp = torch.zeros((), device=device)
     n_acc = 0
 
+    # Quantize gumbel_temp updates to every 1,000 steps to prevent XLA recompiles
+    gumbel_temp = 2.0
+    model.set_gumbel_temperature(gumbel_temp)
+
     for step in range(start_step + 1, args.max_steps + 1):
         wav_cpu, mask_cpu, neg_cpu = _sample_batch()
-        gumbel_temp = max(0.5, 2.0 * (0.25 ** (step / float(args.max_steps))))
-        model.set_gumbel_temperature(gumbel_temp)
+        if step == 1 or step % 1000 == 0:
+            gumbel_temp = max(0.5, 2.0 * (0.25 ** (step / float(args.max_steps))))
+            model.set_gumbel_temperature(gumbel_temp)
 
         wav_d = wav_cpu.to(device)
         mask_d = mask_cpu.to(device)
@@ -260,8 +278,8 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
         n_acc += 1
         torch_xla.sync()
 
-        if step % 50 == 0 or step == args.max_steps:
-            # Single host sync every 50 steps
+        if step in (1, 2, 10) or step % 50 == 0 or step == args.max_steps:
+            # Single host sync every 50 steps (plus steps 1/2/10 to verify XLA speed)
             l_val = float(acc_loss.item()) / max(1, n_acc)
             cl_val = float(acc_cl.item()) / max(1, n_acc)
             dl_val = float(acc_dl.item()) / max(1, n_acc)
@@ -289,7 +307,7 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
                 }
                 if os.environ.get("WANDB_API_KEY"):
                     wandb.log(row, step=step)
-                if step % 500 == 0 or step == 50 or step == args.max_steps:
+                if step in (1, 2, 10, 50) or step % 500 == 0 or step == args.max_steps:
                     print(
                         f"[step {step:5d}/{args.max_steps}] loss={l_val:.3f} "
                         f"cl={cl_val:.3f} dl={dl_val:.3f} perp={perp_val:.1f} "
