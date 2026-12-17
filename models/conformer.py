@@ -77,8 +77,10 @@ class MultiHeadSelfAttentionRotary(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        cos, sin = self.rotary(T, x.device, x.dtype)
+        cos, sin = self.rotary(T, q.device, q.dtype)
         q, k = apply_rotary(q, k, cos, sin)
+        q = q.to(v.dtype)
+        k = k.to(v.dtype)
 
         out = F.scaled_dot_product_attention(
             q, k, v,
