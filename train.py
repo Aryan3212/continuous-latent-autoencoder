@@ -1253,6 +1253,13 @@ def main() -> None:
         n_frames_per_segment = int(model.frontend(_dummy).size(-1))
 
     # Optim
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        if os.environ.get("TORCH_COMPILE_ENCODER") == "1":
+            if is_main:
+                print("[perf] Compiling model.encoder with torch.compile(mode='default')...", flush=True)
+            model.encoder = torch.compile(model.encoder, mode="default")
+    use_fused_adamw = device.type == "cuda"
     ocfg = cfg.optim
     if ocfg.separate_decoder_optim:
         repr_params = [
@@ -1272,6 +1279,7 @@ def main() -> None:
             betas=tuple(ocfg.betas),
             eps=ocfg.eps,
             weight_decay=ocfg.weight_decay,
+            fused=use_fused_adamw,
         )
         dec_base_lr = ocfg.decoder_lr if ocfg.decoder_lr is not None else ocfg.lr
         # Keep zero weight decay on decoder.head so polar phase (cos_raw, sin_raw)
@@ -1286,6 +1294,7 @@ def main() -> None:
             lr=dec_base_lr,
             betas=tuple(ocfg.betas),
             eps=ocfg.eps,
+            fused=use_fused_adamw,
         )
     else:
         repr_params = []
@@ -1297,6 +1306,7 @@ def main() -> None:
             betas=tuple(ocfg.betas),
             eps=ocfg.eps,
             weight_decay=ocfg.weight_decay,
+            fused=use_fused_adamw,
         )
         optimizer_dec = None
 
