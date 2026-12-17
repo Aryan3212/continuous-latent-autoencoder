@@ -40,22 +40,26 @@ SAMPLE_RATE = 16000
 SEG_SAMPLES = 64000  # 4.0s @ 16 kHz -> 200 frames @ 50 Hz
 
 
-def _predecode_to_mmap(data_dir: Path, mmap_path: Path, offsets_path: Path) -> None:
-    if mmap_path.exists() and offsets_path.exists():
+def _predecode_to_mmap(data_dir: Path, mmap_path: Path, offsets_path: Path, texts_path: Path) -> None:
+    if mmap_path.exists() and offsets_path.exists() and texts_path.exists():
         print(f"[mmap] Reusing existing {mmap_path}", flush=True)
         return
     manifest = data_dir / "train.jsonl"
-    paths: list[str] = []
+    items: list[tuple[str, str]] = []
     with manifest.open("r", encoding="utf-8") as f:
         for line in f:
+            if not line.strip():
+                continue
             row = json.loads(line)
-            p = row.get("path") or row["audio_path"]
-            paths.append(p if os.path.isabs(p) else str(data_dir / p))
+            p = row.get("audio_filepath") or row.get("path") or row["audio_path"]
+            full_p = p if os.path.isabs(p) else str(data_dir / p)
+            items.append((full_p, str(row.get("text", ""))))
 
-    print(f"[mmap] Pre-decoding {len(paths):,} MP3s in 16 threads...", flush=True)
+    print(f"[mmap] Pre-decoding {len(items):,} MP3s in 16 threads...", flush=True)
     t0 = time.perf_counter()
 
-    def _dec(p: str) -> np.ndarray | None:
+    def _dec(item: tuple[str, str]) -> tuple[np.ndarray, str] | None:
+        p, txt = item
         try:
             x, sr = sf.read(p, dtype="float32", always_2d=False)
             if x.ndim > 1:
@@ -65,15 +69,17 @@ def _predecode_to_mmap(data_dir: Path, mmap_path: Path, offsets_path: Path) -> N
                 x = torchaudio.functional.resample(t, sr, SAMPLE_RATE).squeeze(0).numpy()
             if len(x) < 16000:
                 return None
-            return np.clip(x * 32767.0, -32768.0, 32767.0).astype(np.int16)
+            return np.clip(x * 32767.0, -32768.0, 32767.0).astype(np.int16), txt
         except Exception:
             return None
 
     chunks: list[np.ndarray] = []
+    kept_texts: list[str] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-        for arr in ex.map(_dec, paths):
-            if arr is not None:
-                chunks.append(arr)
+        for res in ex.map(_dec, items):
+            if res is not None:
+                chunks.append(res[0])
+                kept_texts.append(res[1])
 
     total = sum(len(c) for c in chunks)
     offsets = np.empty(len(chunks) + 1, dtype=np.int64)
@@ -88,6 +94,7 @@ def _predecode_to_mmap(data_dir: Path, mmap_path: Path, offsets_path: Path) -> N
     mm.flush()
     del mm
     np.savez(offsets_path, offsets=offsets)
+    texts_path.write_text(json.dumps(kept_texts, ensure_ascii=False), encoding="utf-8")
     print(f"[mmap] Decoded {len(chunks):,} clips ({total * 2 / 1e9:.2f} GB) in {time.perf_counter() - t0:.1f}s.", flush=True)
 
 
@@ -115,6 +122,16 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
     offsets = np.load(args.offsets_path)["offsets"]
     n_clips = len(offsets) - 1
     mm = np.memmap(args.mmap_path, dtype=np.int16, mode="r", shape=(int(offsets[-1]),))
+    texts: list[str] = json.loads(Path(args.texts_path).read_text(encoding="utf-8"))
+
+    # Detached CPU online CTC probe (0% XLA graph impact!)
+    from eval.eval_asr import build_charset, encode_text, greedy_decode_ctc
+    from jiwer import cer as jiwer_cer
+
+    probe_charset = build_charset(texts[:20000])
+    probe_head = nn.Sequential(nn.LayerNorm(384), nn.Linear(384, len(probe_charset)))
+    probe_opt = torch.optim.AdamW(probe_head.parameters(), lr=3e-3, weight_decay=1e-4)
+    probe_ctc = nn.CTCLoss(blank=0, zero_infinity=True)
 
     cfg = load_config(args.config)
     overrides = [
@@ -209,26 +226,31 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
             flush=True,
         )
 
-    def _sample_batch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _sample_batch() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[str], list[bool]]:
         idxs = rng_np.integers(0, n_clips, size=per_bs)
         wav_np = np.zeros((per_bs, 1, SEG_SAMPLES), dtype=np.float32)
         valid_np = np.zeros((per_bs, t_frames), dtype=np.float32)
+        batch_texts: list[str] = []
+        is_uncropped: list[bool] = []
         for b, cid in enumerate(idxs):
             s0, s1 = int(offsets[cid]), int(offsets[cid + 1])
             n = s1 - s0
+            batch_texts.append(texts[cid])
             if n >= SEG_SAMPLES:
                 st = int(rng_np.integers(0, n - SEG_SAMPLES + 1))
                 seg = mm[s0 + st : s0 + st + SEG_SAMPLES].astype(np.float32) * (1.0 / 32767.0)
                 wav_np[b, 0, :] = seg
                 valid_np[b, :] = 1.0
+                is_uncropped.append(n <= SEG_SAMPLES + 8000)
             else:
                 seg = mm[s0:s1].astype(np.float32) * (1.0 / 32767.0)
                 wav_np[b, 0, : len(seg)] = seg
                 vf = min(t_frames, max(1, len(seg) // 320))
                 valid_np[b, :vf] = 1.0
+                is_uncropped.append(True)
         local_m = make_span_masks(per_bs, t_frames, mask_cfg)  # (B, 200) float32
         enc_m = torch.cat((zeros_g, local_m), dim=0)  # (2B, 200)
-        return torch.from_numpy(wav_np), enc_m, torch.from_numpy(valid_np)
+        return torch.from_numpy(wav_np), enc_m, torch.from_numpy(valid_np), batch_texts, is_uncropped
 
     model.train()
     t_log = time.perf_counter()
@@ -238,7 +260,7 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
     n_acc = 0
 
     for step in range(1, args.max_steps + 1):
-        wav_cpu, enc_mask_cpu, valid_cpu = _sample_batch()
+        wav_cpu, enc_mask_cpu, valid_cpu, batch_texts, is_uncropped = _sample_batch()
         cur_lr = _cosine_lr(step - 1)
         lr_cpu.fill_(cur_lr)
         lr_tensor.copy_(lr_cpu)
@@ -292,25 +314,56 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
             n_acc = 0
             t_log = time.perf_counter()
 
-            # Lightweight lag3 + eff_rank diagnostic on master every 250 steps (CPU, zero XLA graph impact)
+            # Detached CPU online CTC probe + lag3 + eff_rank (0% XLA graph impact)
             diag_str = ""
             extra_wb: dict[str, float] = {}
-            if is_master and (step == 50 or step % 250 == 0 or step == args.max_steps):
-                with torch.no_grad():
-                    zg = z_cat[:per_bs].detach().float().cpu()  # (B, 384, 200)
-                    a = zg[:, :, :-3]
-                    b = zg[:, :, 3:]
-                    a = a - a.mean(dim=-1, keepdim=True)
-                    b = b - b.mean(dim=-1, keepdim=True)
-                    lag3 = float(((a * b).sum(dim=-1) / (a.norm(dim=-1) * b.norm(dim=-1)).clamp_min(1e-6)).mean().item())
-                    zf = zg.permute(0, 2, 1).reshape(-1, zg.size(1))[:2048]
-                    zf = zf - zf.mean(dim=0, keepdim=True)
-                    svals = torch.linalg.svdvals(zf)
-                    eigs = (svals.square() / max(1, zf.size(0) - 1)).clamp_min(1e-12)
-                    eff_rank = float((eigs.sum().square() / eigs.square().sum()).item())
-                    extra_wb["diag/lag3_corr"] = lag3
-                    extra_wb["diag/effective_rank"] = eff_rank
-                    diag_str = f" lag3={lag3:.3f} erank={eff_rank:.1f}"
+            if is_master and step % 50 == 0:
+                zg = z_cat[:per_bs].detach().float().cpu()  # (B, 384, 200)
+                keep = [
+                    i for i, (ok, t) in enumerate(zip(is_uncropped, batch_texts))
+                    if ok and len(t.strip()) >= 2
+                ]
+                if keep:
+                    xb = zg[keep].transpose(1, 2).contiguous()  # (K, 200, 384)
+                    in_lens = valid_cpu[keep].sum(dim=-1).long().clamp_min(1)
+                    tgts = [torch.tensor(encode_text(batch_texts[i], probe_charset), dtype=torch.long) for i in keep]
+                    t_lens = torch.tensor([len(t) for t in tgts], dtype=torch.long)
+                    valid_k = [j for j, tl in enumerate(t_lens.tolist()) if 0 < tl < int(in_lens[j])]
+                    if valid_k:
+                        xb_v = xb[valid_k]
+                        in_v = in_lens[valid_k]
+                        tgts_v = [tgts[j] for j in valid_k]
+                        tl_v = torch.tensor([len(t) for t in tgts_v], dtype=torch.long)
+                        probe_head.train()
+                        lp = probe_head(xb_v).log_softmax(dim=-1)
+                        p_loss = probe_ctc(lp.transpose(0, 1), torch.cat(tgts_v), in_v, tl_v)
+                        if torch.isfinite(p_loss):
+                            probe_opt.zero_grad()
+                            p_loss.backward()
+                            torch.nn.utils.clip_grad_norm_(probe_head.parameters(), 5.0)
+                            probe_opt.step()
+                            extra_wb["probe/online_ctc_loss"] = float(p_loss.item())
+                            if step == 50 or step % 250 == 0 or step == args.max_steps:
+                                refs = [batch_texts[keep[j]] for j in valid_k]
+                                hyps = greedy_decode_ctc(lp.detach(), probe_charset, in_v)
+                                p_cer = float(jiwer_cer(refs, hyps))
+                                extra_wb["probe/online_cer"] = p_cer
+                                diag_str += f" ctc={float(p_loss.item()):.2f} pCER={p_cer:.3f}"
+                if step == 50 or step % 250 == 0 or step == args.max_steps:
+                    with torch.no_grad():
+                        a = zg[:, :, :-3]
+                        b = zg[:, :, 3:]
+                        a = a - a.mean(dim=-1, keepdim=True)
+                        b = b - b.mean(dim=-1, keepdim=True)
+                        lag3 = float(((a * b).sum(dim=-1) / (a.norm(dim=-1) * b.norm(dim=-1)).clamp_min(1e-6)).mean().item())
+                        zf = zg.permute(0, 2, 1).reshape(-1, zg.size(1))[:2048]
+                        zf = zf - zf.mean(dim=0, keepdim=True)
+                        svals = torch.linalg.svdvals(zf)
+                        eigs = (svals.square() / max(1, zf.size(0) - 1)).clamp_min(1e-12)
+                        eff_rank = float((eigs.sum().square() / eigs.square().sum()).item())
+                        extra_wb["diag/lag3_corr"] = lag3
+                        extra_wb["diag/effective_rank"] = eff_rank
+                        diag_str += f" lag3={lag3:.3f} erank={eff_rank:.1f}"
 
             if is_master:
                 if step in (1, 2, 10, 50) or step % 250 == 0 or step == args.max_steps:
@@ -469,9 +522,10 @@ def main() -> None:
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
     args.mmap_path = str(Path(args.data_dir) / "train_pcm16.mmap")
     args.offsets_path = str(Path(args.data_dir) / "train_pcm16_offsets.npz")
+    args.texts_path = str(Path(args.data_dir) / "train_texts.json")
 
     if not args.eval_only:
-        _predecode_to_mmap(Path(args.data_dir), Path(args.mmap_path), Path(args.offsets_path))
+        _predecode_to_mmap(Path(args.data_dir), Path(args.mmap_path), Path(args.offsets_path), Path(args.texts_path))
         import torch_xla.distributed.xla_multiprocessing as xmp
 
         xmp.spawn(_tpu_worker, args=(args,), start_method="spawn")
