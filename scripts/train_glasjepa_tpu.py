@@ -49,7 +49,7 @@ def _predecode_to_mmap(data_dir: Path, mmap_path: Path, offsets_path: Path) -> N
     with manifest.open("r", encoding="utf-8") as f:
         for line in f:
             row = json.loads(line)
-            p = row["audio_path"]
+            p = row.get("path") or row["audio_path"]
             paths.append(p if os.path.isabs(p) else str(data_dir / p))
 
     print(f"[mmap] Pre-decoding {len(paths):,} MP3s in 16 threads...", flush=True)
