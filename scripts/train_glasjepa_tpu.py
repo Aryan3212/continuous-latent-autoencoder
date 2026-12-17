@@ -149,9 +149,9 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
         f"optim.scheduler.warmup_steps={args.warmup_steps}",
         "loss.recon_weight=0.0",
         "loss.wav_l1_weight=0.0",
-        "loss.jepa.sum_over_dim=true",
-        "loss.jepa.weight=0.99",
-        "loss.sigreg.weight=0.01",
+        f"loss.jepa.sum_over_dim={'true' if args.sum_over_dim else 'false'}",
+        f"loss.jepa.weight={args.jepa_weight}",
+        f"loss.sigreg.weight={args.sigreg_weight}",
         "loss.sigreg.global_views_only=true",
         "loss.sigreg.shuffled_marginal=true",
         f"loss.sigreg.group_size={args.per_core_batch_size}",
@@ -212,9 +212,9 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
                 "warmup_steps": args.warmup_steps,
                 "shuffled_marginal": True,
                 "group_size": args.per_core_batch_size,
-                "sum_over_dim": True,
-                "jepa_weight": 0.99,
-                "sigreg_weight": 0.01,
+                "sum_over_dim": bool(args.sum_over_dim),
+                "jepa_weight": float(args.jepa_weight),
+                "sigreg_weight": float(args.sigreg_weight),
                 "t_max": 3.0,
             },
         )
@@ -286,16 +286,19 @@ def _tpu_worker(rank: int, args: argparse.Namespace) -> None:
             p_g = p32[:per_bs]  # (B, 128, 200)
             p_l = p32[per_bs:]  # (B, 128, 200)
 
-            # Exact GLaS-JEPA Eq. 1: sum over D=128 on masked valid frames, stop_grad target
+            # GLaS-JEPA Eq. 1: masked MSE with stop_grad target
             mask_l = enc_mask_d[per_bs:] * valid_d  # (B, 200)
-            diff_sq = (p_l - p_g.detach()).square().sum(dim=1)  # (B, 200)
+            if args.sum_over_dim:
+                diff_sq = (p_l - p_g.detach()).square().sum(dim=1)  # (B, 200)
+            else:
+                diff_sq = (p_l - p_g.detach()).square().mean(dim=1)  # (B, 200)
             l_jepa = (diff_sq * mask_l).sum() / mask_l.sum().clamp_min(1.0)
 
-            # Exact GLaS-JEPA Fig. 3b: Shuffled Marginal SIGReg on global views only
+            # GLaS-JEPA Fig. 3b: Shuffled Marginal SIGReg on global views only
             sig_flat = p_g.permute(2, 0, 1).reshape(-1, p_g.size(1))  # (200*B, 128)
             l_sig = sigreg(sig_flat, step=step)
 
-            loss = 0.99 * l_jepa + 0.01 * l_sig
+            loss = float(args.jepa_weight) * l_jepa + float(args.sigreg_weight) * l_sig
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(repr_params, 4.0)
@@ -522,6 +525,9 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--warmup-steps", type=int, default=2000)
     p.add_argument("--save-every", type=int, default=3000)
+    p.add_argument("--jepa-weight", type=float, default=0.90)
+    p.add_argument("--sigreg-weight", type=float, default=0.10)
+    p.add_argument("--sum-over-dim", action="store_true")
     p.add_argument("--eval-only", action="store_true")
     args = p.parse_args()
 
