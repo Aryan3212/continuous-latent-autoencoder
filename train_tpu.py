@@ -846,8 +846,11 @@ def _tpu_worker(local_index: int, flags: dict[str, Any]) -> None:
         )
         _shutdown = True
 
-    signal.signal(signal.SIGINT, _stop_handler)
-    signal.signal(signal.SIGTERM, _stop_handler)
+    try:
+        signal.signal(signal.SIGINT, _stop_handler)
+        signal.signal(signal.SIGTERM, _stop_handler)
+    except ValueError:
+        pass  # 1-chip PJRT xmp.spawn runs worker in a non-main thread
 
     device = xm.xla_device()
     world_size = _xla_world_size(xm, xr)
