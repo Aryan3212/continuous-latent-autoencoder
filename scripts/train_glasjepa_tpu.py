@@ -419,73 +419,82 @@ def _run_fast_eval_cpu(ckpt_path: Path, eval_cache_path: Path, run_id: str) -> d
     from jiwer import cer as jiwer_cer, wer as jiwer_wer
     from eval.common import build_charset, greedy_decode_ctc
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     from schema import Config
 
     cfg = Config.model_validate(state["config"])
-    model = Autoencoder(cfg.model)
+    model = Autoencoder(cfg.model).to(device)
     model.load_state_dict(state["model"])
     model.eval()
 
     cache = torch.load(eval_cache_path, map_location="cpu", weights_only=False)
-    tr_items, de_items = cache["tr"], cache["de"]
-    charset = build_charset([t for _, t in tr_items])
+    rows_tr, wavs_tr = cache["rows_tr"], cache["wavs_tr"]
+    rows_de, wavs_de = cache["rows_de"], cache["wavs_de"]
+    text_tr = [r["text"] for r in rows_tr]
+    text_de = [r["text"] for r in rows_de]
+    charset = build_charset(text_tr)
     vocab = {c: i for i, c in enumerate(charset)}
 
-    l4_buf: list[torch.Tensor] = []
-
-    def _hook(_mod, _inp, out):
-        l4_buf.append(out.detach())
-
-    handle = model.encoder.layers[3].register_forward_hook(_hook)
-
-    def _extract(items: list[tuple[torch.Tensor, str]]) -> tuple[list[torch.Tensor], list[torch.Tensor], list[str]]:
-        f4_list, f8_list, texts = [], [], []
+    def _extract(wavs: list[np.ndarray], bs: int = 16) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+        n = len(wavs)
+        f4_list: list[torch.Tensor] = [None] * n  # type: ignore[list-item]
+        f8_list: list[torch.Tensor] = [None] * n  # type: ignore[list-item]
         with torch.no_grad():
-            for wav, txt in items:
-                x = wav.float().view(1, 1, -1)
-                l4_buf.clear()
-                h0 = model.frontend(x)
-                z8 = model.encoder(h0)  # (1, 384, T)
-                f4 = l4_buf[0].squeeze(0).to(torch.float16)  # (T, 384)
-                f8 = z8.squeeze(0).transpose(0, 1).to(torch.float16)  # (T, 384)
-                f4_list.append(f4)
-                f8_list.append(f8)
-                texts.append(txt)
-        return f4_list, f8_list, texts
+            for s in range(0, n, bs):
+                idx = list(range(s, min(n, s + bs)))
+                ws = [torch.from_numpy(wavs[i].astype(np.float32) * (1.0 / 32767.0)) for i in idx]
+                max_len = max(w.numel() for w in ws)
+                # Pad to multiple of 320 for clean frontend stride alignment
+                max_len = ((max_len + 319) // 320) * 320
+                xb = torch.zeros(len(idx), 1, max_len, dtype=torch.float32, device=device)
+                for b, w in enumerate(ws):
+                    xb[b, 0, : w.numel()] = w.to(device)
+                h0 = model.frontend(xb)
+                _, layer_outs = model.encoder(h0, return_all_layers=True)
+                l4 = layer_outs[3].transpose(1, 2).to("cpu", dtype=torch.float16)  # (B, T, 384)
+                l8 = layer_outs[7].transpose(1, 2).to("cpu", dtype=torch.float16)  # (B, T, 384)
+                for b, i in enumerate(idx):
+                    vf = min(l4.size(1), max(1, ws[b].numel() // 320))
+                    f4_list[i] = l4[b, :vf].contiguous()
+                    f8_list[i] = l8[b, :vf].contiguous()
+        return f4_list, f8_list
 
-    print(f"[eval] Extracting L4 + L8 features for {len(tr_items)} train + {len(de_items)} dev clips...", flush=True)
-    tr_l4, tr_l8, text_tr = _extract(tr_items)
-    de_l4, de_l8, text_de = _extract(de_items)
-    handle.remove()
+    t0 = time.perf_counter()
+    print(f"[eval] Extracting L4 + L8 features for {len(wavs_tr)} train + {len(wavs_de)} dev clips on {device}...", flush=True)
+    tr_l4, tr_l8 = _extract(wavs_tr)
+    de_l4, de_l8 = _extract(wavs_de)
+    print(f"[eval] Extracted in {time.perf_counter() - t0:.1f}s.", flush=True)
 
     def _run_lin_probe(feats_tr: list[torch.Tensor], feats_de: list[torch.Tensor]) -> dict:
+        torch.manual_seed(42)
         d = feats_tr[0].size(-1)
-        head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, len(charset)))
+        head = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, len(charset))).to(device)
         opt = torch.optim.AdamW(head.parameters(), lr=3e-3, weight_decay=1e-4)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=3000, eta_min=1.5e-4)
         ctc = nn.CTCLoss(blank=0, zero_infinity=True)
         rng = np.random.default_rng(42)
         targets_tr = [torch.tensor([vocab[c] for c in t.lower() if c in vocab], dtype=torch.long) for t in text_tr]
-        for ep in range(25):
-            perm = rng.permutation(len(feats_tr))
-            head.train()
-            for s in range(0, len(perm), 32):
-                idx = perm[s : s + 32]
-                lens = torch.tensor([feats_tr[i].size(0) for i in idx], dtype=torch.long)
-                tmax = int(lens.max())
-                xb = torch.zeros(len(idx), tmax, d, dtype=torch.float32)
-                for b, i in enumerate(idx):
-                    xb[b, : feats_tr[i].size(0)] = feats_tr[i].float()
-                tgts = [targets_tr[i] for i in idx]
-                t_lens = torch.tensor([len(t) for t in tgts], dtype=torch.long)
-                t_cat = torch.cat(tgts)
-                lp = head(xb).float().log_softmax(dim=-1).transpose(0, 1)
-                loss = ctc(lp, t_cat, lens, t_lens)
-                if torch.isfinite(loss):
-                    opt.zero_grad()
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(head.parameters(), 5.0)
-                    opt.step()
+        valid_ids = [i for i, t in enumerate(targets_tr) if 0 < len(t) < feats_tr[i].size(0)]
+        head.train()
+        for _step in range(3000):
+            idx = rng.choice(valid_ids, size=32, replace=False)
+            lens = torch.tensor([feats_tr[i].size(0) for i in idx], dtype=torch.long)
+            tmax = int(lens.max())
+            xb = torch.zeros(len(idx), tmax, d, dtype=torch.float32)
+            for b, i in enumerate(idx):
+                xb[b, : feats_tr[i].size(0)] = feats_tr[i].float()
+            tgts = [targets_tr[i] for i in idx]
+            t_lens = torch.tensor([len(t) for t in tgts], dtype=torch.long)
+            t_cat = torch.cat(tgts)
+            lp = head(xb.to(device)).float().log_softmax(dim=-1).transpose(0, 1).cpu()
+            loss = ctc(lp, t_cat, lens, t_lens)
+            if torch.isfinite(loss):
+                opt.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(head.parameters(), 5.0)
+                opt.step()
+            sched.step()
         head.eval()
         hyps = [""] * len(feats_de)
         with torch.no_grad():
@@ -496,7 +505,7 @@ def _run_fast_eval_cpu(ckpt_path: Path, eval_cache_path: Path, run_id: str) -> d
                 xb = torch.zeros(len(idx), tmax, d, dtype=torch.float32)
                 for b, i in enumerate(idx):
                     xb[b, : feats_de[i].size(0)] = feats_de[i].float()
-                lp = head(xb).float().log_softmax(dim=-1)
+                lp = head(xb.to(device)).float().log_softmax(dim=-1).cpu()
                 for oi, h in zip(idx, greedy_decode_ctc(lp, charset, lens.tolist())):
                     hyps[oi] = h
         return {
